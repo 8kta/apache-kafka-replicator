@@ -3,7 +3,6 @@ package com.octavalo.kafka.connector;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.ConsumerGroupDescription;
 import org.apache.kafka.clients.admin.ConsumerGroupListing;
-import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -11,8 +10,6 @@ import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.ConsumerGroupState;
 import org.apache.kafka.common.TopicPartition;
-import org.apache.kafka.common.config.TopicConfig;
-import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,7 +24,6 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Properties;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -108,22 +104,7 @@ final class OffsetTranslator implements AutoCloseable {
 
     /** Creates the syncs topic on the target cluster when it does not exist yet. */
     static void ensureSyncsTopic(Admin targetAdmin, String topic) throws Exception {
-        if (targetAdmin.listTopics().names().get(TIMEOUT_MS, TimeUnit.MILLISECONDS).contains(topic)) {
-            return;
-        }
-        int brokers = targetAdmin.describeCluster().nodes().get(TIMEOUT_MS, TimeUnit.MILLISECONDS).size();
-        Map<String, String> configs = new HashMap<>();
-        configs.put(TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.CLEANUP_POLICY_DELETE);
-        configs.put(TopicConfig.RETENTION_MS_CONFIG, String.valueOf(SYNCS_RETENTION_MS));
-        NewTopic newTopic = new NewTopic(topic, 1, (short) Math.max(1, Math.min(3, brokers))).configs(configs);
-        try {
-            targetAdmin.createTopics(Collections.singleton(newTopic)).all().get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            log.info("Created offset syncs topic '{}' on the target cluster", topic);
-        } catch (ExecutionException e) {
-            if (!(e.getCause() instanceof TopicExistsException)) {
-                throw e;
-            }
-        }
+        InternalTopics.ensure(targetAdmin, topic, SYNCS_RETENTION_MS, "target");
     }
 
     OffsetSyncs.Store store() {

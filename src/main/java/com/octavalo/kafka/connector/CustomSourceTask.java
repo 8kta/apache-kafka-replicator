@@ -112,6 +112,7 @@ public class CustomSourceTask extends SourceTask {
     private volatile Producer<byte[], byte[]> syncProducer;
     private String syncsTopic;
     private OffsetSyncs.Emitter syncEmitter;
+    private String heartbeatsTopic;
 
     /** For tests: replaces how the producer for offset syncs is created. */
     void setSyncProducerFactory(Function<Properties, Producer<byte[], byte[]>> factory) {
@@ -232,6 +233,7 @@ public class CustomSourceTask extends SourceTask {
         committedToSource.clear();
         nextSourceCommit = clock.getAsLong() + SOURCE_COMMIT_INTERVAL_MS;
 
+        heartbeatsTopic = props.get(CustomSourceConnector.TASK_HEARTBEATS_TOPIC_CONFIG);
         syncsTopic = props.get(CustomSourceConnector.TASK_OFFSET_SYNCS_TOPIC_CONFIG);
         if (config.getOffsetTranslationEnabled() && syncsTopic != null) {
             Properties producerProps = config.getTargetAdminProperties();
@@ -473,6 +475,9 @@ public class CustomSourceTask extends SourceTask {
         ReplicatedRecord replicated = (ReplicatedRecord) record;
         long now = clock.getAsLong();
         current.recordReplicated(replicated.source, replicated.bytes, replicated.sourceTimestamp, now);
+        if (replicated.source.topic().equals(heartbeatsTopic)) {
+            current.recordHeartbeat(replicated.sourceTimestamp);
+        }
         acknowledged.merge(replicated.source, replicated.recordOffset + 1, Math::max);
         Producer<byte[], byte[]> producer = syncProducer;
         if (producer != null && metadata.hasOffset() && syncEmitter.shouldEmit(replicated.source, now)) {

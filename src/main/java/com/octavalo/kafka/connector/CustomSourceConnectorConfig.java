@@ -203,6 +203,17 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
     private static final String OFFSET_TRANSLATION_SYNCS_TOPIC_DOC = "Topic on the target cluster where the "
             + "offset mappings are kept. Default: _replicator-offset-syncs.<connector name>";
 
+    public static final String HEARTBEATS_ENABLE_CONFIG = "heartbeats.enable";
+    private static final String HEARTBEATS_ENABLE_DOC = "Write a heartbeat record to a topic on the source cluster "
+            + "every heartbeats.interval.ms and replicate it like any other topic. The task metric "
+            + "last-heartbeat-age-ms then shows how long ago the newest heartbeat reached the target, which "
+            + "reveals a stalled replication even when the source topics are idle";
+    public static final String HEARTBEATS_TOPIC_CONFIG = "heartbeats.topic";
+    private static final String HEARTBEATS_TOPIC_DOC = "Source topic for heartbeats (created when missing). "
+            + "Default: _replicator-heartbeats.<connector name>; its copy on the target is named by topic.rename.format";
+    public static final String HEARTBEATS_INTERVAL_MS_CONFIG = "heartbeats.interval.ms";
+    private static final String HEARTBEATS_INTERVAL_MS_DOC = "How often a heartbeat is written";
+
     /** Prefix for extra source consumer settings, passed through with the prefix removed. */
     public static final String SOURCE_CONSUMER_PREFIX = "source.consumer.";
 
@@ -501,7 +512,11 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                 .define(OFFSET_TRANSLATION_SYNC_INTERVAL_MS_CONFIG, Type.LONG, 5_000L, ConfigDef.Range.atLeast(0),
                         Importance.LOW, OFFSET_TRANSLATION_SYNC_INTERVAL_MS_DOC)
                 .define(OFFSET_TRANSLATION_SYNCS_TOPIC_CONFIG, Type.STRING, null, Importance.LOW,
-                        OFFSET_TRANSLATION_SYNCS_TOPIC_DOC);
+                        OFFSET_TRANSLATION_SYNCS_TOPIC_DOC)
+                .define(HEARTBEATS_ENABLE_CONFIG, Type.BOOLEAN, false, Importance.MEDIUM, HEARTBEATS_ENABLE_DOC)
+                .define(HEARTBEATS_TOPIC_CONFIG, Type.STRING, null, Importance.LOW, HEARTBEATS_TOPIC_DOC)
+                .define(HEARTBEATS_INTERVAL_MS_CONFIG, Type.LONG, 1_000L, ConfigDef.Range.atLeast(100),
+                        Importance.LOW, HEARTBEATS_INTERVAL_MS_DOC);
     }
 
     public String getSourceBootstrapServers() {
@@ -777,6 +792,19 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
     public String getOffsetSyncsTopic(String connectorName) {
         String topic = getString(OFFSET_TRANSLATION_SYNCS_TOPIC_CONFIG);
         return blank(topic) ? "_replicator-offset-syncs." + connectorName : topic.trim();
+    }
+
+    public boolean getHeartbeatsEnabled() {
+        return getBoolean(HEARTBEATS_ENABLE_CONFIG);
+    }
+
+    public long getHeartbeatsIntervalMs() {
+        return getLong(HEARTBEATS_INTERVAL_MS_CONFIG);
+    }
+
+    public String getHeartbeatsTopic(String connectorName) {
+        String topic = getString(HEARTBEATS_TOPIC_CONFIG);
+        return blank(topic) ? "_replicator-heartbeats." + connectorName : topic.trim();
     }
 
     private List<Pattern> patterns(String key) {

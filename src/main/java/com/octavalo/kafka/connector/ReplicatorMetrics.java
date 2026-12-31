@@ -51,6 +51,7 @@ final class ReplicatorMetrics implements AutoCloseable {
     private final Map<TopicPartition, PartitionSensors> partitions = new ConcurrentHashMap<>();
     private final Map<TopicPartition, Long> lag = new ConcurrentHashMap<>();
     private volatile int assignedPartitions;
+    private volatile long lastHeartbeat = -1;
 
     ReplicatorMetrics(String connector, String task) {
         this(connector, task, Collections.singletonList(new JmxReporter()), Time.SYSTEM);
@@ -85,6 +86,23 @@ final class ReplicatorMetrics implements AutoCloseable {
             long latency = Math.max(0, nowMs - sourceTimestamp);
             taskLatency.record(latency, nowMs);
             sensors.latency.record(latency, nowMs);
+        }
+    }
+
+    /**
+     * A heartbeat written at {@code heartbeatTimestamp} reached the target. The first one registers the
+     * {@code last-heartbeat-age-ms} gauge, so only the task that replicates the heartbeats reports it.
+     */
+    void recordHeartbeat(long heartbeatTimestamp) {
+        if (heartbeatTimestamp < 0 || heartbeatTimestamp <= lastHeartbeat) {
+            return;
+        }
+        boolean first = lastHeartbeat < 0;
+        lastHeartbeat = heartbeatTimestamp;
+        if (first) {
+            metrics.addMetric(name("last-heartbeat-age-ms", TASK_GROUP,
+                    "Time since the newest heartbeat that reached the target was written on the source", taskTags),
+                    (Gauge<Long>) (config, now) -> Math.max(0, now - lastHeartbeat));
         }
     }
 

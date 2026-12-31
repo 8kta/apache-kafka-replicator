@@ -50,6 +50,7 @@ apache-kafka-replicator/
 - **Consumer failover**: Consumer group offsets are translated to the target cluster, so applications can switch clusters and continue where they were
 - **Two-way replication**: Provenance headers stop records from looping between clusters that replicate to each other
 - **Start position**: Resume from Connect's offsets or from a source consumer group; progress is committed to the source group so lag shows in standard tools
+- **Heartbeats**: Replication liveness is measured end to end, even when topics are idle
 - **Monitoring**: Replication latency, throughput and lag per task and per source partition, over JMX and Prometheus
 - **Docker image**: A Connect worker with the plugin and a Prometheus endpoint, configured through environment variables
 
@@ -327,12 +328,14 @@ Each task publishes JMX metrics in the `kafka.connect.replicator` domain:
 
 | MBean | Attributes |
 |---|---|
-| `type=replicator-task-metrics,connector=C,task=N` | `records-replicated-rate`, `records-replicated-total`, `bytes-replicated-rate`, `bytes-replicated-total`, `replication-latency-ms-avg`, `replication-latency-ms-max`, `assigned-partitions` |
+| `type=replicator-task-metrics,connector=C,task=N` | `records-replicated-rate`, `records-replicated-total`, `bytes-replicated-rate`, `bytes-replicated-total`, `replication-latency-ms-avg`, `replication-latency-ms-max`, `assigned-partitions`, `last-heartbeat-age-ms` (with heartbeats) |
 | `type=replicator-partition-metrics,connector=C,task=N,topic=T,partition=P` | the same rates, totals and latencies for one source partition, plus `records-lag` |
 
 - **Replication latency:** time from the source record's timestamp until the target cluster acknowledged the copy. It is measured from the source timestamp even with `preserve.timestamps=false`. While the connector catches up on old records it shows their age. Average and maximum cover roughly the last minute; with nothing copied in that time they are `NaN`.
 - **Records lag:** records in the source partition that the task has not fetched yet (from the consumer's view of the partition's end offset). Records fetched but not yet acknowledged by the target are not included.
 - **Bytes** count keys and values; headers are not included.
+- Totals belong to a task instance and start again from 0 when Connect restarts a task; use `rate()` / `increase()` in Prometheus.
+- **Heartbeats** (`heartbeats.enable=true`): the connector writes a record every `heartbeats.interval.ms` (default 1000) to `_replicator-heartbeats.<connector name>` on the source (`heartbeats.topic`), and it is replicated like any other topic. The task that copies it reports `last-heartbeat-age-ms`: the time since the newest heartbeat that reached the target was written. It keeps growing when anything on the way stalls (source, task, target), even if the source topics are idle, and because heartbeats flow, latency is never `NaN` while replication works. Alert on, for example, `max by (connector) (kafka_replicator_task_last_heartbeat_age_ms) > 30000`. Consumers on the target can read the heartbeats topic too.
 - Records and bytes are counted when the target acknowledges them, so with exactly-once they include records of transactions that were later aborted.
 
 With the Docker image, the same metrics are on `http://<host>:9404/metrics`:
@@ -537,6 +540,7 @@ The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Ka
 `DockerImageIT` builds the image from `target/docker`:
 
 17. A worker configured only through environment variables replicates records, and its Prometheus endpoint reports the records, bytes, latency, lag and assigned partitions per task and partition
+17b. Heartbeats: with an idle topic, `last-heartbeat-age-ms` stays under 3 s; while the source broker is paused it climbs above 10 s, and it drops again once the broker is back
 
 Run a single scenario:
 ```bash

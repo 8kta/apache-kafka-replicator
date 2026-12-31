@@ -49,6 +49,7 @@ public class CustomSourceConnector extends SourceConnector {
     static final String TASK_SOURCE_CLUSTER_ID_CONFIG = "task.source.cluster.id";
     static final String TASK_TARGET_CLUSTER_ID_CONFIG = "task.target.cluster.id";
     static final String TASK_OFFSET_SYNCS_TOPIC_CONFIG = "task.offset.syncs.topic";
+    static final String TASK_HEARTBEATS_TOPIC_CONFIG = "task.heartbeats.topic";
 
     private static final long ADMIN_TIMEOUT_MS = 30_000;
 
@@ -72,6 +73,16 @@ public class CustomSourceConnector extends SourceConnector {
     private OffsetTranslator offsetTranslator;
     private Function<Properties, org.apache.kafka.clients.consumer.Consumer<byte[], byte[]>> syncsConsumerFactory =
             OffsetTranslator::defaultConsumer;
+
+    private String heartbeatsTopic;
+    private HeartbeatEmitter heartbeats;
+    private Function<Properties, org.apache.kafka.clients.producer.Producer<byte[], byte[]>> heartbeatProducerFactory =
+            HeartbeatEmitter::defaultProducer;
+
+    /** For tests: replaces how the heartbeat producer is created. */
+    void setHeartbeatProducerFactory(Function<Properties, org.apache.kafka.clients.producer.Producer<byte[], byte[]>> factory) {
+        this.heartbeatProducerFactory = factory;
+    }
 
     /** For tests: replaces how the consumer of the offset syncs topic is created. */
     void setSyncsConsumerFactory(Function<Properties, org.apache.kafka.clients.consumer.Consumer<byte[], byte[]>> factory) {
@@ -108,7 +119,7 @@ public class CustomSourceConnector extends SourceConnector {
             staticAssignment = config.useStaticAssignment();
             // Listing topics (regex), describing source topics (topic management) and knowing the partitions to
             // hand out (static assignment) need a source admin
-            if (config.getTopicsRegex() != null || targetAdmin != null || staticAssignment) {
+            if (config.getTopicsRegex() != null || targetAdmin != null || staticAssignment || config.getHeartbeatsEnabled()) {
                 sourceAdmin = adminFactory.apply(config.getSourceClientProperties());
             }
 
@@ -126,6 +137,11 @@ public class CustomSourceConnector extends SourceConnector {
                 }
             } else {
                 log.info("target.bootstrap.servers is not set: target topics are not created, expanded or synced");
+            }
+
+            if (config.getHeartbeatsEnabled()) {
+                heartbeatsTopic = config.getHeartbeatsTopic(connectorName());
+                InternalTopics.ensure(sourceAdmin, heartbeatsTopic, HeartbeatEmitter.RETENTION_MS, "source");
             }
 
             currentTopics = discoverTopics();
@@ -159,6 +175,14 @@ public class CustomSourceConnector extends SourceConnector {
                     topicMonitor.scheduleWithFixedDelay(translator::run, translation, translation, TimeUnit.MILLISECONDS);
                     log.info("Translating consumer group offsets every {} ms (offset syncs in '{}')", translation, syncsTopic);
                 }
+            }
+
+            if (heartbeatsTopic != null) {
+                heartbeats = new HeartbeatEmitter(heartbeatProducerFactory.apply(
+                        HeartbeatEmitter.producerProperties(config, connectorName())), heartbeatsTopic, connectorName(),
+                        System::currentTimeMillis);
+                heartbeats.start(config.getHeartbeatsIntervalMs());
+                log.info("Writing heartbeats to '{}' every {} ms", heartbeatsTopic, config.getHeartbeatsIntervalMs());
             }
 
             log.info("CustomSourceConnector started successfully");
@@ -235,6 +259,10 @@ public class CustomSourceConnector extends SourceConnector {
             selected = selector.literalTopics();
         }
         Set<String> valid = new TreeSet<>();
+        if (heartbeatsTopic != null) {
+            // Replicated whatever the selection says; it is excluded by name pattern like other internal topics
+            valid.add(heartbeatsTopic);
+        }
         for (String topic : selected) {
             String target = namer.targetTopic(topic);
             if (TopicNamer.isLegalTopicName(target)) {
@@ -313,6 +341,9 @@ public class CustomSourceConnector extends SourceConnector {
         }
         if (syncsTopic != null) {
             taskConfig.put(TASK_OFFSET_SYNCS_TOPIC_CONFIG, syncsTopic);
+        }
+        if (heartbeatsTopic != null) {
+            taskConfig.put(TASK_HEARTBEATS_TOPIC_CONFIG, heartbeatsTopic);
         }
         return taskConfig;
     }
@@ -477,6 +508,11 @@ public class CustomSourceConnector extends SourceConnector {
             }
             topicMonitor = null;
         }
+        if (heartbeats != null) {
+            heartbeats.close();
+            heartbeats = null;
+        }
+        heartbeatsTopic = null;
         if (offsetTranslator != null) {
             offsetTranslator.close();
             offsetTranslator = null;

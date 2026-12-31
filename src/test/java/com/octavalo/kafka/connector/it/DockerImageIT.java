@@ -5,6 +5,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.images.builder.ImageFromDockerfile;
@@ -106,6 +107,9 @@ class DockerImageIT extends ReplicatorItSupport {
         ConnectRestClient client = restClient(worker);
         client.createConnector(name, settings);
         waitForRunning(client, worker, name, 2);
+        // Counters belong to a task instance; let Connect finish starting the tasks before counting
+        Thread.sleep(5000);
+        waitForRunning(client, worker, name, 2);
 
         List<ProducerRecord<byte[], byte[]>> sent = numbered(topic, 3, 0, 300);
         produce(SOURCE, sent);
@@ -124,7 +128,10 @@ class DockerImageIT extends ReplicatorItSupport {
         } catch (AssertionError e) {
             String replicatorLines = last[0] == null ? "(no scrape)" : last[0].lines()
                     .filter(l -> l.contains("replicat")).limit(40).reduce((a, b) -> a + "\n" + b).orElse("(none)");
-            fail(e.getMessage() + "\nreplicator metrics:\n" + replicatorLines);
+            String taskLog = worker.getLogs().lines().filter(l -> l.contains(name) && (l.contains("WARN") || l.contains("ERROR")
+                    || l.contains("Starting CustomSourceTask") || l.contains("Stopping"))).limit(40)
+                    .reduce((a, b) -> a + "\n" + b).orElse("(none)");
+            fail(e.getMessage() + "\nreplicator metrics:\n" + replicatorLines + "\nworker log:\n" + taskLog);
         }
         String metrics = last[0];
         for (int p = 0; p < 3; p++) {
@@ -140,5 +147,53 @@ class DockerImageIT extends ReplicatorItSupport {
         System.out.printf("[DockerImageIT] latency max %.0f ms; sample lines:%n%s%n", latency,
                 metrics.lines().filter(l -> l.startsWith("kafka_replicator_task_") && l.contains(name)).limit(12)
                         .reduce((a, b) -> a + "\n" + b).orElse(""));
+    }
+
+    @Test
+    @DisplayName("17b. Heartbeats: last-heartbeat-age-ms stays low while replication works and grows when it stalls")
+    void heartbeatsRevealStalls() throws Exception {
+        String id = uniqueId();
+        String topic = "idle-" + id;
+        String name = "beats-" + id;
+        createTopic(SOURCE, topic, 1);
+
+        Map<String, String> settings = new HashMap<>();
+        settings.put("connector.class", CONNECTOR_CLASS);
+        settings.put("tasks.max", "1");
+        settings.put("source.bootstrap.servers", "source:19092");
+        settings.put("source.group.id", name);
+        settings.put("topics", topic);
+        settings.put("target.bootstrap.servers", "target:19092");
+        settings.put("heartbeats.enable", "true");
+        settings.put("heartbeats.interval.ms", "500");
+        settings.put("key.converter", BYTE_ARRAY_CONVERTER);
+        settings.put("value.converter", BYTE_ARRAY_CONVERTER);
+        settings.put("header.converter", BYTE_ARRAY_CONVERTER);
+        ConnectRestClient client = restClient(worker);
+        client.createConnector(name, settings);
+        try {
+            waitForRunning(client, worker, name, 1);
+            String connector = "connector=\"" + name + "\"";
+            String age = "kafka_replicator_task_last_heartbeat_age_ms";
+            // The topic is idle, yet the heartbeats show replication is alive
+            await("fresh heartbeats on the target", Duration.ofSeconds(60), () -> {
+                double value = sum(scrape(), age, connector);
+                return !Double.isNaN(value) && value < 3000;
+            });
+            assertTrue(consumeAvailable(TARGET, "_replicator-heartbeats." + name).size() > 0, "heartbeats copied to the target");
+
+            // The source cluster stops responding: the age keeps growing
+            DockerClientFactory.instance().client().pauseContainerCmd(SOURCE.getContainerId()).exec();
+            try {
+                await("heartbeat age above 10 s while the source is unreachable", Duration.ofSeconds(60),
+                        () -> sum(scrape(), age, connector) > 10_000);
+            } finally {
+                DockerClientFactory.instance().client().unpauseContainerCmd(SOURCE.getContainerId()).exec();
+            }
+            await("heartbeats fresh again after the source recovered", Duration.ofSeconds(120),
+                    () -> sum(scrape(), age, connector) < 3000);
+        } finally {
+            client.deleteConnector(name);
+        }
     }
 }
