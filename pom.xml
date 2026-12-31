@@ -23,6 +23,7 @@
         <!-- apache/kafka images start at 3.7.0; used for both clusters and the Connect worker in the ITs -->
         <it.kafka.image>apache/kafka:3.7.0</it.kafka.image>
         <!-- Jar loaded into the Connect worker by the ITs; override with -Dit.connector.jar=... to test another build -->
+        <jmx.exporter.version>1.0.1</jmx.exporter.version>
         <it.connector.jar>${project.build.directory}/${project.build.finalName}-jar-with-dependencies.jar</it.connector.jar>
     </properties>
 
@@ -152,6 +153,74 @@
                 </executions>
             </plugin>
 
+            <!-- Docker build context in target/docker: docker build -t kafka-replicator target/docker -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-resources-plugin</artifactId>
+                <version>3.3.1</version>
+                <executions>
+                    <execution>
+                        <id>docker-context</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>copy-resources</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/docker</outputDirectory>
+                            <resources>
+                                <resource>
+                                    <directory>src/main/docker</directory>
+                                </resource>
+                            </resources>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>docker-context-plugin</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>copy-resources</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/docker/replicator</outputDirectory>
+                            <resources>
+                                <resource>
+                                    <directory>${project.build.directory}</directory>
+                                    <includes>
+                                        <include>${project.build.finalName}-jar-with-dependencies.jar</include>
+                                    </includes>
+                                </resource>
+                            </resources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.8.1</version>
+                <executions>
+                    <execution>
+                        <id>docker-context-jmx-exporter</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>copy</goal>
+                        </goals>
+                        <configuration>
+                            <artifactItems>
+                                <artifactItem>
+                                    <groupId>io.prometheus.jmx</groupId>
+                                    <artifactId>jmx_prometheus_javaagent</artifactId>
+                                    <version>${jmx.exporter.version}</version>
+                                    <destFileName>jmx_prometheus_javaagent.jar</destFileName>
+                                </artifactItem>
+                            </artifactItems>
+                            <outputDirectory>${project.build.directory}/docker</outputDirectory>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
@@ -167,6 +236,7 @@
                     <systemPropertyVariables>
                         <connector.jar>${it.connector.jar}</connector.jar>
                         <kafka.image>${it.kafka.image}</kafka.image>
+                        <docker.context>${project.build.directory}/docker</docker.context>
                     </systemPropertyVariables>
                 </configuration>
                 <executions>

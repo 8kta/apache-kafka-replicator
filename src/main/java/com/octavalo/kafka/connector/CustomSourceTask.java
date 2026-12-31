@@ -7,6 +7,7 @@ import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigException;
@@ -32,6 +33,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -84,10 +86,17 @@ public class CustomSourceTask extends SourceTask {
     private LongSupplier clock = System::currentTimeMillis;
     /** Set by the rebalance listener (which runs inside consumer.poll) and thrown from poll(). */
     private volatile ConnectException assignmentFailure;
+    /** JMX metrics of this task; created in start(), closed in stop(). */
+    private volatile ReplicatorMetrics metrics;
 
     /** For tests: replaces how the target-cluster Admin client is created. */
     void setTargetAdminFactory(Function<Properties, Admin> factory) {
         this.targetAdminFactory = factory;
+    }
+
+    /** For tests: the metrics of the running task (null when stopped). */
+    ReplicatorMetrics metrics() {
+        return metrics;
     }
 
     /** For tests: replaces the clock used for pending-partition timeouts. */
@@ -127,6 +136,8 @@ public class CustomSourceTask extends SourceTask {
             // Long enough for the connector's topic monitor to run at least twice
             pendingTimeoutMs = 2 * config.getTopicPollIntervalMs() + 60_000;
             log.info("Task ID: {}", taskId);
+            closeMetrics();
+            metrics = new ReplicatorMetrics(props.getOrDefault("name", config.getSourceGroupId()), taskId);
 
             Properties targetAdminProps = config.getTargetAdminProperties();
             if (targetAdminProps != null) {
@@ -164,10 +175,12 @@ public class CustomSourceTask extends SourceTask {
         } catch (ConnectException e) {
             log.error("Failed to start task: {}", e.getMessage());
             closeConsumer();
+            closeMetrics();
             throw e;
         } catch (Exception e) {
             log.error("Unexpected error while starting task: {}", e.getMessage(), e);
             closeConsumer();
+            closeMetrics();
             throw new ConnectException("Failed to start task: " + e.getMessage(), e);
         }
     }
@@ -290,6 +303,7 @@ public class CustomSourceTask extends SourceTask {
 
             // The rebalance listener runs inside consumer.poll(); never emit records after it rejected an assignment
             throwIfAssignmentFailed();
+            updateLagMetrics();
 
             if (records.isEmpty()) {
                 log.trace("No records available in this poll cycle");
@@ -303,6 +317,39 @@ public class CustomSourceTask extends SourceTask {
             }
             return sourceRecords;
         }
+    }
+
+    /** Lag per assigned partition, as known by the consumer after the last fetch. */
+    private void updateLagMetrics() {
+        ReplicatorMetrics current = metrics;
+        if (current == null) {
+            return;
+        }
+        Set<TopicPartition> assignment = consumer.assignment();
+        if (assignment == null) {
+            return;
+        }
+        current.setAssignedPartitions(assignment.size());
+        for (TopicPartition tp : assignment) {
+            OptionalLong lag = consumer.currentLag(tp);
+            if (lag != null && lag.isPresent()) {
+                current.updateLag(tp, lag.getAsLong());
+            }
+        }
+    }
+
+    /**
+     * Called by Connect once the target cluster acknowledged a record (from the producer's thread), or with
+     * null metadata when a transformation dropped it.
+     */
+    @Override
+    public void commitRecord(SourceRecord record, RecordMetadata metadata) {
+        ReplicatorMetrics current = metrics;
+        if (current == null || metadata == null || !(record instanceof ReplicatedRecord)) {
+            return;
+        }
+        ReplicatedRecord replicated = (ReplicatedRecord) record;
+        current.recordReplicated(replicated.source, replicated.bytes, replicated.sourceTimestamp, clock.getAsLong());
     }
 
     private void throwIfAssignmentFailed() {
@@ -485,7 +532,9 @@ public class CustomSourceTask extends SourceTask {
         // A negative timestamp means the source record has none; the producer would reject it
         Long timestamp = preserveTimestamps && record.timestamp() >= 0 ? record.timestamp() : null;
 
-        return new SourceRecord(
+        long bytes = (record.key() == null ? 0 : record.key().length) + (record.value() == null ? 0 : record.value().length);
+        return new ReplicatedRecord(
+                new TopicPartition(record.topic(), record.partition()), record.timestamp(), bytes,
                 sourcePartition(record.topic(), record.partition()),
                 Collections.singletonMap(OFFSET_KEY, record.offset() + 1),
                 targetTopicFor(record.topic()),
@@ -496,6 +545,25 @@ public class CustomSourceTask extends SourceTask {
                 record.value(),
                 timestamp,
                 headers);
+    }
+
+    /**
+     * A SourceRecord that remembers where it came from, for the metrics. Connect passes the record returned by
+     * poll() (before any transformation) to commitRecord().
+     */
+    static final class ReplicatedRecord extends SourceRecord {
+        final TopicPartition source;
+        final long sourceTimestamp;
+        final long bytes;
+
+        ReplicatedRecord(TopicPartition source, long sourceTimestamp, long bytes, Map<String, ?> sourcePartition,
+                         Map<String, ?> sourceOffset, String topic, Integer partition, Schema keySchema, Object key,
+                         Schema valueSchema, Object value, Long timestamp, Iterable<org.apache.kafka.connect.header.Header> headers) {
+            super(sourcePartition, sourceOffset, topic, partition, keySchema, key, valueSchema, value, timestamp, headers);
+            this.source = source;
+            this.sourceTimestamp = sourceTimestamp;
+            this.bytes = bytes;
+        }
     }
 
     private static Map<String, Object> sourcePartition(String topic, int partition) {
@@ -558,6 +626,10 @@ public class CustomSourceTask extends SourceTask {
         public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
             log.info("Task {} partitions revoked: {}", taskId, partitions);
             pending.keySet().removeAll(partitions);
+            ReplicatorMetrics current = metrics;
+            if (current != null) {
+                current.removePartitions(partitions);
+            }
         }
 
         @Override
@@ -588,7 +660,20 @@ public class CustomSourceTask extends SourceTask {
             current.wakeup();
         }
         closeConsumer();
+        closeMetrics();
         log.info("CustomSourceTask stopped successfully");
+    }
+
+    private void closeMetrics() {
+        ReplicatorMetrics current = metrics;
+        metrics = null;
+        if (current != null) {
+            try {
+                current.close();
+            } catch (Exception e) {
+                log.warn("Error closing metrics: {}", e.getMessage());
+            }
+        }
     }
 
     private void closeConsumer() {

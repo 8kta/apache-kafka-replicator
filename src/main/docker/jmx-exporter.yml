@@ -1,0 +1,21 @@
+# Prometheus JMX exporter rules: replicator metrics get stable names (*-total attributes become counters
+# ending in _total); everything else (Connect worker, producer, consumer) uses the exporter's default naming.
+lowercaseOutputName: true
+rules:
+  - pattern: 'kafka.connect.replicator<type=replicator-partition-metrics, connector=(.+), task=(.+), topic=(.+), partition=(.+)><>([a-z-]+)-total'
+    name: kafka_replicator_partition_$5
+    type: COUNTER
+    labels: {connector: "$1", task: "$2", topic: "$3", partition: "$4"}
+  - pattern: 'kafka.connect.replicator<type=replicator-partition-metrics, connector=(.+), task=(.+), topic=(.+), partition=(.+)><>([a-z-]+)'
+    name: kafka_replicator_partition_$5
+    type: GAUGE
+    labels: {connector: "$1", task: "$2", topic: "$3", partition: "$4"}
+  - pattern: 'kafka.connect.replicator<type=replicator-task-metrics, connector=(.+), task=(.+)><>([a-z-]+)-total'
+    name: kafka_replicator_task_$3
+    type: COUNTER
+    labels: {connector: "$1", task: "$2"}
+  - pattern: 'kafka.connect.replicator<type=replicator-task-metrics, connector=(.+), task=(.+)><>([a-z-]+)'
+    name: kafka_replicator_task_$3
+    type: GAUGE
+    labels: {connector: "$1", task: "$2"}
+  - pattern: '.*'

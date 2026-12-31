@@ -9,19 +9,21 @@ apache-kafka-replicator/
 ├── src/
 │   ├── main/
 │   │   ├── java/com/octavalo/kafka/connector/
-│   │   │   ├── CustomSourceConnector.java       # Main connector class
-│   │   │   ├── CustomSourceTask.java            # Task implementation with consumer logic
-│   │   │   └── CustomSourceConnectorConfig.java # Configuration with JAAS/SSL support
+│   │   │   ├── CustomSourceConnector.java       # Connector: topic discovery, task configs, validation
+│   │   │   ├── CustomSourceTask.java            # Task: consumes from the source, hands records to Connect
+│   │   │   ├── CustomSourceConnectorConfig.java # Configuration, including SASL/SSL settings
+│   │   │   ├── TopicSelector.java               # Which source topics are replicated
+│   │   │   ├── TopicNamer.java                  # Target topic names (topic.rename.format)
+│   │   │   ├── TopicManager.java                # Creates, expands and syncs target topics
+│   │   │   └── ReplicatorMetrics.java           # JMX metrics per task and partition
+│   │   ├── docker/                              # Dockerfile, entrypoint, Prometheus exporter rules
 │   │   └── resources/
 │   │       └── custom-source-connector.properties
-│   └── test/
-│       └── java/com/octavalo/kafka/connector/
-│           ├── CustomSourceConnectorTest.java        # Connector unit tests
-│           ├── CustomSourceTaskTest.java             # Task unit tests
-│           └── CustomSourceConnectorConfigTest.java  # Configuration unit tests
-├── pom.xml                                      # Maven build configuration
-├── README.md                                    # This file
-└── .gitignore                                   # Git ignore rules
+│   └── test/java/com/octavalo/kafka/connector/
+│       ├── *Test.java                           # Unit tests (mvn test)
+│       └── it/*IT.java                          # End-to-end tests with Docker (mvn verify)
+├── pom.xml
+└── README.md
 ```
 
 ## Components
@@ -45,6 +47,8 @@ apache-kafka-replicator/
 - **Offset management**: Automatic offset tracking and resumption
 - **Security support**: SASL/SSL authentication for source cluster
 - **Configurable performance**: Tunable batch sizes and poll intervals
+- **Monitoring**: Replication latency, throughput and lag per task and per source partition, over JMX and Prometheus
+- **Docker image**: A Connect worker with the plugin and a Prometheus endpoint, configured through environment variables
 
 ## Prerequisites
 
@@ -279,6 +283,53 @@ curl -X POST http://localhost:8083/connectors \
   }'
 ```
 
+### Docker
+
+`mvn package` also prepares a Docker build context in `target/docker`: a Kafka Connect worker (`apache/kafka:3.7.0`) with the plugin installed and the Prometheus JMX exporter.
+```bash
+mvn package -DskipTests
+docker build -t kafka-replicator target/docker
+docker run -d --name replicator -p 8083:8083 -p 9404:9404 \
+  -e CONNECT_BOOTSTRAP_SERVERS=target-kafka:9092 \
+  -e CONNECT_GROUP_ID=replicator \
+  kafka-replicator
+```
+Then create connectors through the REST API on port 8083 as shown above.
+
+The worker is configured with `CONNECT_*` environment variables: strip the prefix, lowercase, and `_` becomes `.` (`CONNECT_OFFSET_FLUSH_INTERVAL_MS` → `offset.flush.interval.ms`; `__` becomes `_` and `___` becomes `-` for the rare keys that need them). Only `CONNECT_BOOTSTRAP_SERVERS` is required, the cluster where Connect keeps its state (usually the target). Defaults:
+
+| Setting | Default |
+|---|---|
+| `group.id` | `kafka-replicator` |
+| `config/offset/status.storage.topic` | `_<group.id>-configs`, `-offsets`, `-status` |
+| `key/value/header.converter` | `ByteArrayConverter` |
+| `listeners` | `http://0.0.0.0:8083` |
+| `rest.advertised.host.name` | the container's host name |
+
+Workers started with the same `CONNECT_GROUP_ID` and Kafka cluster form one Connect cluster. For a single-broker test cluster, also set `CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR=1` (and the same for `OFFSET` and `STATUS`). For exactly-once, set `CONNECT_EXACTLY_ONCE_SOURCE_SUPPORT=enabled`. Prometheus metrics are served on `METRICS_PORT` (default `9404`; set it empty to turn them off). The worker config is printed at startup, without settings whose name contains password, secret or jaas.
+
+## Monitoring
+
+Each task publishes JMX metrics in the `kafka.connect.replicator` domain:
+
+| MBean | Attributes |
+|---|---|
+| `type=replicator-task-metrics,connector=C,task=N` | `records-replicated-rate`, `records-replicated-total`, `bytes-replicated-rate`, `bytes-replicated-total`, `replication-latency-ms-avg`, `replication-latency-ms-max`, `assigned-partitions` |
+| `type=replicator-partition-metrics,connector=C,task=N,topic=T,partition=P` | the same rates, totals and latencies for one source partition, plus `records-lag` |
+
+- **Replication latency:** time from the source record's timestamp until the target cluster acknowledged the copy. It is measured from the source timestamp even with `preserve.timestamps=false`. While the connector catches up on old records it shows their age. Average and maximum cover roughly the last minute; with nothing copied in that time they are `NaN`.
+- **Records lag:** records in the source partition that the task has not fetched yet (from the consumer's view of the partition's end offset). Records fetched but not yet acknowledged by the target are not included.
+- **Bytes** count keys and values; headers are not included.
+- Records and bytes are counted when the target acknowledges them, so with exactly-once they include records of transactions that were later aborted.
+
+With the Docker image, the same metrics are on `http://<host>:9404/metrics`:
+```
+kafka_replicator_task_records_replicated_total{connector="orders",task="0"} 200.0
+kafka_replicator_task_replication_latency_ms_max{connector="orders",task="0"} 174.0
+kafka_replicator_partition_records_lag{connector="orders",task="0",topic="orders",partition="1"} 0.0
+```
+Example alerts: `max by (connector) (kafka_replicator_partition_records_lag) > 10000`, or `kafka_replicator_task_replication_latency_ms_max > 60000`. Kafka Connect's own metrics (task status, errors, offset commits) and the consumer and producer metrics are exported too, under the exporter's default names (`kafka_connect_*`, `kafka_consumer_*`, `kafka_producer_*`). Without the image, attach the [Prometheus JMX exporter](https://github.com/prometheus/jmx_exporter) to your worker with `src/main/docker/jmx-exporter.yml`, or read the MBeans with any JMX tool.
+
 ## Managing Connectors
 
 ### Check connector status:
@@ -464,6 +515,10 @@ The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Ka
 
 7. A single-partition topic resumes exactly (nothing lost or copied twice). A multi-partition topic loses nothing; the partition whose offset the old version kept resumes exactly, while the others start over (see *Upgrading from the original version*)
 
+`DockerImageIT` builds the image from `target/docker`:
+
+17. A worker configured only through environment variables replicates records, and its Prometheus endpoint reports the records, bytes, latency, lag and assigned partitions per task and partition
+
 Run a single scenario:
 ```bash
 mvn verify -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false -Dit.test='ReplicatorIT#resumesAfterRestart'
@@ -485,6 +540,12 @@ Available log levels:
 - **TRACE**: Very detailed trace information (individual record processing)
 
 ## Troubleshooting
+
+### Docker image exits with "CONNECT_BOOTSTRAP_SERVERS must be set"
+Pass the Kafka cluster where Connect keeps its state, e.g. `-e CONNECT_BOOTSTRAP_SERVERS=target-kafka:9092`.
+
+### `replication-latency-ms-avg` is NaN
+Nothing was copied in about the last minute. Check `records-lag`: if it is 0 the source is idle.
 
 ### Dependencies not resolved
 Run `mvn clean install` to download all dependencies.
