@@ -236,7 +236,7 @@ final class OffsetTranslator implements AutoCloseable {
     public void close() {
         if (syncsConsumer != null) {
             try {
-                syncsConsumer.close(Duration.ofSeconds(10));
+                syncsConsumer.close(Duration.ZERO);
             } catch (Exception e) {
                 log.warn("Error closing the offset syncs consumer: {}", e.getMessage());
             }

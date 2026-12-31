@@ -576,6 +576,13 @@ The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Ka
 
 22. Keys and values get the target registry's schema IDs (which differ from the source's), payloads are unchanged, the schemas and their references are registered in the target under the renamed topic's subjects, and data not in the wire format is copied as is
 
+`ChaosIT` breaks its own pair of clusters (and two Connect workers, one with exactly-once enabled) while records flow; a record counts as lost if it is in the source topic at the end but not in the target:
+
+23. The source broker is killed and restarted; records written before and after are all replicated
+24. The target broker, which also holds Connect's state, is killed and restarted; nothing is lost
+25. The source is cut off from the Connect worker for 30 s by a network partition; nothing is lost (at-least-once: a few hundred records can be copied twice)
+26. With exactly-once, the target broker is killed and restarted; a `read_committed` consumer sees every record exactly once
+
 `UpgradeIT` upgrades a running deployment from the original version (`src/test/resources/upgrade/kafka-connector-1.0.0-9a250b8.jar`, built from commit `9a250b8` on `main`): a Connect worker with the old jar replicates, is stopped, and a worker with the new jar joins the same Connect cluster and takes over:
 
 7. A single-partition topic resumes exactly (nothing lost or copied twice). A multi-partition topic loses nothing; the partition whose offset the old version kept resumes exactly, while the others start over (see *Upgrading from the original version*)
@@ -611,6 +618,9 @@ Available log levels:
 
 ### Docker image exits with "CONNECT_BOOTSTRAP_SERVERS must be set"
 Pass the Kafka cluster where Connect keeps its state, e.g. `-e CONNECT_BOOTSTRAP_SERVERS=target-kafka:9092`.
+
+### Replication stops for minutes after the Kafka cluster holding Connect's state was down
+When a worker loses its Connect group (its Kafka cluster is unreachable for more than a few seconds), it rejoins as a new member, and Connect waits `scheduled.rebalance.max.delay.ms` (default 300000, 5 minutes) before giving the old member's connectors and tasks out again, in case it comes back. The connector shows `UNASSIGNED` meanwhile. Lower it in the worker config (e.g. `CONNECT_SCHEDULED_REBALANCE_MAX_DELAY_MS=30000` with the Docker image) for faster recovery, at the cost of more task movement when a worker briefly restarts. The failure tests use 10 s.
 
 ### Consumer group offsets are not translated
 - The group must have committed offsets on the source for replicated topics, and no active members on the target.

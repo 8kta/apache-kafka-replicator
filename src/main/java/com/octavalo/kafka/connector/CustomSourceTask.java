@@ -64,8 +64,15 @@ public class CustomSourceTask extends SourceTask {
     /** Offsets written by earlier versions: {source_topic: t} -> {partition_N: nextOffset}. */
     private static final String LEGACY_PARTITION_PREFIX = "partition_";
 
-    private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(30);
-    private static final long TARGET_DESCRIBE_TIMEOUT_MS = 30_000;
+    /**
+     * Connect gives a task task.shutdown.graceful.timeout.ms (5 s by default) to stop, and treats it as
+     * unresponsive after that, so closing must stay well within it even when a cluster is unreachable.
+     */
+    private static final Duration CONSUMER_CLOSE_TIMEOUT = Duration.ofSeconds(2);
+    private static final Duration SOURCE_COMMIT_TIMEOUT = Duration.ofSeconds(2);
+    private static final Duration SYNC_PRODUCER_CLOSE_TIMEOUT = Duration.ofSeconds(1);
+    /** Short, since it runs on the poll thread and stop() waits for poll() to return. */
+    private static final long TARGET_DESCRIBE_TIMEOUT_MS = 5_000;
     /** How often replication progress is committed to the source consumer group. */
     static final long SOURCE_COMMIT_INTERVAL_MS = 5_000;
     /** How often partitions waiting for their target topic are rechecked. */
@@ -456,7 +463,7 @@ public class CustomSourceTask extends SourceTask {
         }
         try {
             if (now) {
-                consumer.commitSync(offsets, Duration.ofSeconds(10));
+                consumer.commitSync(offsets, SOURCE_COMMIT_TIMEOUT);
             } else {
                 consumer.commitAsync(offsets, (committed, error) -> {
                     if (error != null) {
@@ -544,7 +551,23 @@ public class CustomSourceTask extends SourceTask {
             String sourceTopic = entry.getKey();
             List<TopicPartition> topicPartitions = entry.getValue();
             int highest = highestPartition(topicPartitions);
-            Problem problem = checkTarget(sourceTopic, highest, false);
+            Problem problem;
+            try {
+                problem = checkTarget(sourceTopic, highest, false);
+            } catch (ConnectException e) {
+                if (!isTransient(e)) {
+                    throw e;
+                }
+                // The target is unreachable right now (e.g. restarting): wait instead of failing the task
+                long deadline = clock.getAsLong() + pendingTimeoutMs;
+                for (TopicPartition tp : topicPartitions) {
+                    pending.put(tp, deadline);
+                }
+                consumer.pause(topicPartitions);
+                nextPendingCheck = clock.getAsLong() + PENDING_CHECK_INTERVAL_MS;
+                log.warn("Pausing {} until the target topic can be checked: {}", topicPartitions, e.getMessage());
+                continue;
+            }
             if (problem == null) {
                 continue;
             }
@@ -598,6 +621,13 @@ public class CustomSourceTask extends SourceTask {
                 return;
             }
         }
+    }
+
+    /** Errors that go away by themselves: timeouts and Kafka's retriable errors. */
+    private static boolean isTransient(ConnectException e) {
+        Throwable cause = e.getCause();
+        return cause instanceof java.util.concurrent.TimeoutException
+                || cause instanceof org.apache.kafka.common.errors.RetriableException;
     }
 
     private boolean connectorWillFix(Problem problem) {
@@ -869,7 +899,7 @@ public class CustomSourceTask extends SourceTask {
         synchronized (consumerLock) {
             if (targetAdmin != null) {
                 try {
-                    targetAdmin.close(CLOSE_TIMEOUT);
+                    targetAdmin.close(Duration.ZERO);
                 } catch (Exception e) {
                     log.warn("Error closing target admin client: {}", e.getMessage());
                 } finally {
@@ -880,7 +910,7 @@ public class CustomSourceTask extends SourceTask {
             syncProducer = null;
             if (producer != null) {
                 try {
-                    producer.close(CLOSE_TIMEOUT);
+                    producer.close(SYNC_PRODUCER_CLOSE_TIMEOUT);
                 } catch (Exception e) {
                     log.warn("Error closing the offset syncs producer: {}", e.getMessage());
                 }
@@ -891,7 +921,7 @@ public class CustomSourceTask extends SourceTask {
             maybeCommitToSource(true);
             try {
                 log.debug("Closing Kafka consumer");
-                consumer.close(CLOSE_TIMEOUT);
+                consumer.close(CONSUMER_CLOSE_TIMEOUT);
                 log.info("Source Kafka consumer closed successfully");
             } catch (Exception e) {
                 log.error("Error closing consumer: {}", e.getMessage(), e);

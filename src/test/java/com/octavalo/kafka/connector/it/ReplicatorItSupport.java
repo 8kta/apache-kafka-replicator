@@ -92,16 +92,23 @@ abstract class ReplicatorItSupport {
      */
     protected static GenericContainer<?> newConnectWorker(Path jar, String alias, String groupId, String storagePrefix,
                                                           String... extraWorkerProperties) {
+        return newConnectWorker(NETWORK, "target:19092", jar, alias, groupId, storagePrefix, extraWorkerProperties)
+                .dependsOn(SOURCE, TARGET);
+    }
+
+    /** Like {@link #newConnectWorker(Path, String, String, String, String...)}, on any network and Kafka cluster. */
+    protected static GenericContainer<?> newConnectWorker(Network network, String bootstrap, Path jar, String alias,
+                                                          String groupId, String storagePrefix,
+                                                          String... extraWorkerProperties) {
         return new GenericContainer<>(IMAGE)
-                .withNetwork(NETWORK)
+                .withNetwork(network)
                 .withNetworkAliases(alias)
-                .dependsOn(SOURCE, TARGET)
                 .withExposedPorts(8083)
                 .withCopyFileToContainer(MountableFile.forHostPath(jar), "/opt/connectors/replicator/replicator.jar")
                 .withCreateContainerCmdModifier(cmd -> cmd.withEntrypoint("/bin/bash"))
                 .withCommand("-c", String.join("\n",
                         "cat > /tmp/worker.properties <<'EOF'",
-                        "bootstrap.servers=target:19092",
+                        "bootstrap.servers=" + bootstrap,
                         "group.id=" + groupId,
                         "config.storage.topic=" + storagePrefix + "-configs",
                         "offset.storage.topic=" + storagePrefix + "-offsets",

@@ -37,6 +37,12 @@ final class ConnectRestClient {
         return send("POST", "/connectors", Map.of("name", name, "config", config), 400);
     }
 
+    java.util.List<String> connectorNames() {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        send("GET", "/connectors", null, 200).forEach(n -> names.add(n.asText()));
+        return names;
+    }
+
     void deleteConnector(String name) {
         send("DELETE", "/connectors/" + name, null, 204, 404);
     }

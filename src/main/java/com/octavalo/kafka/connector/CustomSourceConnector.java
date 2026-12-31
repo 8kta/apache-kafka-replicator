@@ -510,7 +510,8 @@ public class CustomSourceConnector extends SourceConnector {
         if (topicMonitor != null) {
             topicMonitor.shutdownNow();
             try {
-                topicMonitor.awaitTermination(10, TimeUnit.SECONDS);
+                // Connect allows 5 s for a connector to stop; admin calls in progress are cut short below
+                topicMonitor.awaitTermination(1, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
@@ -539,7 +540,7 @@ public class CustomSourceConnector extends SourceConnector {
     private static void closeQuietly(Admin admin) {
         if (admin != null) {
             try {
-                admin.close(Duration.ofSeconds(10));
+                admin.close(Duration.ZERO);
             } catch (Exception e) {
                 log.warn("Error closing admin client: {}", e.getMessage());
             }

@@ -81,7 +81,7 @@ final class HeartbeatEmitter implements AutoCloseable {
     public void close() {
         executor.shutdownNow();
         try {
-            producer.close(Duration.ofSeconds(10));
+            producer.close(Duration.ZERO);
         } catch (Exception e) {
             log.warn("Error closing the heartbeat producer: {}", e.getMessage());
         }
