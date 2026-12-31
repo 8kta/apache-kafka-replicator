@@ -33,8 +33,8 @@ public class CustomSourceConnector extends SourceConnector {
             }
             
             log.debug("Validating connector configuration");
-            configProps = props;
             config = new CustomSourceConnectorConfig(props);
+            configProps = new HashMap<>(props);
             
             log.info("CustomSourceConnector started successfully");
             log.info("Source cluster: {}", config.getSourceBootstrapServers());
@@ -43,9 +43,12 @@ public class CustomSourceConnector extends SourceConnector {
             log.info("Consumer group: {}", config.getSourceGroupId());
             log.info("Security protocol: {}", config.getSourceSecurityProtocol());
             
+        } catch (ConnectException e) {
+            log.error("Failed to start connector: {}", e.getMessage());
+            throw e;
         } catch (ConfigException e) {
-            log.error("Configuration error while starting connector: {}", e.getMessage(), e);
-            throw new ConnectException("Failed to start connector due to configuration error", e);
+            log.error("Configuration error while starting connector: {}", e.getMessage());
+            throw new ConnectException("Invalid connector configuration: " + e.getMessage(), e);
         } catch (Exception e) {
             log.error("Unexpected error while starting connector: {}", e.getMessage(), e);
             throw new ConnectException("Failed to start connector", e);
@@ -81,6 +84,9 @@ public class CustomSourceConnector extends SourceConnector {
             log.info("Successfully created {} task configuration(s)", configs.size());
             return configs;
             
+        } catch (ConnectException e) {
+            log.error("Error creating task configurations: {}", e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("Error creating task configurations: {}", e.getMessage(), e);
             throw new ConnectException("Failed to create task configurations", e);

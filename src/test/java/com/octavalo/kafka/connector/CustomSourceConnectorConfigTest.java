@@ -294,6 +294,8 @@ class CustomSourceConnectorConfigTest {
     @DisplayName("Passwords are hidden when the config is printed")
     void passwordsAreMaskedInToString() {
         Map<String, String> props = minimal();
+        props.put("source.sasl.mechanism", "PLAIN");
+        props.put("source.sasl.username", "alice");
         props.put("source.sasl.password", "super-secret");
         props.put("source.ssl.truststore.password", "ts-secret");
         String printed = new CustomSourceConnectorConfig(props).values().toString();

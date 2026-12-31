@@ -143,4 +143,32 @@ class CustomSourceTaskOffsetTest {
         overlap.retainAll(assignedPartitions(consumer1));
         assertTrue(overlap.isEmpty(), "both tasks manually assigned " + overlap + ", so those records are copied twice");
     }
+
+    @Test
+    @DisplayName("Upgrade: offsets stored by the previous version ({source_topic} -> partition_N) are still honoured")
+    void resumesFromLegacyOffsetFormat() {
+        Map<String, Object> legacyOffsets = new HashMap<>();
+        legacyOffsets.put("partition_0", 7L);
+        legacyOffsets.put("partition_1", 9L);
+        support.offsetStore.put(java.util.Collections.singletonMap("source_topic", SOURCE_TOPIC), legacyOffsets);
+
+        support.startTask(props);
+        Map<TopicPartition, Long> positions = support.startPositions(support.lastConsumer(), ALL);
+
+        Map<TopicPartition, Long> expected = new HashMap<>();
+        expected.put(tp(0), 7L);
+        expected.put(tp(1), 9L);
+        assertEquals(expected, positions, "upgrading must not re-copy the topic from the beginning");
+    }
+
+    @Test
+    @DisplayName("Upgrade: new-format offsets take precedence over legacy ones")
+    void newOffsetFormatWinsOverLegacy() throws InterruptedException {
+        support.offsetStore.put(java.util.Collections.singletonMap("source_topic", SOURCE_TOPIC),
+                java.util.Collections.singletonMap("partition_0", 2L));
+        replicateAndCommit(records(range(0, 0, 6)));
+
+        support.startTask(props);
+        assertEquals(Long.valueOf(6L), support.startPositions(support.lastConsumer(), ALL).get(tp(0)));
+    }
 }

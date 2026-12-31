@@ -102,18 +102,18 @@ preserve.timestamps=true
 
 **Optional:**
 - `target.topic`: Target topic name (defaults to source topic name if not specified)
-- `source.group.id`: Consumer group ID for source cluster (default: `kafka-replicator-connector`)
+- `source.group.id`: Consumer group ID for source cluster (default: `kafka-replicator-connector`). All tasks of the connector join this one group, so the source partitions are split between them.
 - `poll.timeout.ms`: Timeout for polling source cluster (default: `1000`)
 - `max.poll.records`: Maximum records per poll (default: `500`)
-- `preserve.partitions`: Preserve source partition assignment (default: `true`)
+- `preserve.partitions`: Preserve source partition assignment (default: `true`). **The target topic must have at least as many partitions as the source topic**, otherwise records for the missing partitions fail to send. Set to `false` to let the target producer choose partitions.
 - `preserve.timestamps`: Preserve original message timestamps (default: `true`)
 
 **Security Configuration:**
 - `source.security.protocol`: Security protocol - PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL (default: `PLAINTEXT`)
 - `source.sasl.mechanism`: SASL mechanism - PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, GSSAPI
 - `source.sasl.jaas.config`: Direct JAAS configuration string (most flexible)
-- `source.sasl.username`: Username for SASL authentication (auto-builds JAAS config)
-- `source.sasl.password`: Password for SASL authentication (auto-builds JAAS config)
+- `source.sasl.username`: Username for SASL authentication (auto-builds JAAS config). Must be set together with `source.sasl.password` and requires `source.sasl.mechanism` to be `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`; other combinations are rejected at startup. Ignored when `source.sasl.jaas.config` is set.
+- `source.sasl.password`: Password for SASL authentication (auto-builds JAAS config). Quotes and backslashes are escaped automatically.
 - `source.ssl.truststore.location`: Path to SSL truststore file
 - `source.ssl.truststore.password`: Password for SSL truststore
 - `source.ssl.keystore.location`: Path to SSL keystore file
@@ -264,10 +264,15 @@ curl -X PUT http://localhost:8083/connectors/kafka-replicator-connector/resume
 ## How It Works
 
 1. **Consumer Setup**: The connector creates a Kafka consumer that connects to the source cluster
-2. **Offset Management**: Uses Kafka Connect's offset storage to track progress and enable resumption
-3. **Message Polling**: Continuously polls messages from the source topic
-4. **Data Preservation**: Maintains message keys, values, headers, partitions (optional), and timestamps (optional)
-5. **Production**: Produces messages to the target cluster via Kafka Connect framework
+2. **Task Distribution**: Every task subscribes to the source topic in the same consumer group (`source.group.id`), so each source partition is read by exactly one task
+3. **Offset Management**: Progress is stored in Kafka Connect's offset storage, one entry per source partition (`{source_topic, source_partition}` → `{offset}`). When a task is assigned a partition it resumes from the stored offset; partitions without one start from the earliest offset. Offsets written by earlier versions of the connector (`{source_topic}` → `{partition_N}`) are still read, so upgrading does not re-copy the topic
+4. **Message Polling**: Continuously polls messages from the source topic
+5. **Data Preservation**: Maintains message keys, values, headers, partitions (optional), and timestamps (optional). Source records without a timestamp get one assigned by the target producer
+6. **Production**: Produces messages to the target cluster via Kafka Connect framework
+
+**Delivery guarantee:** at-least-once. After a restart or a rebalance between tasks, a few records that were sent but whose offsets were not yet committed by Kafka Connect may be replicated again.
+
+**Error handling:** temporary source-cluster errors (timeouts, broker unavailable) are retried. Permanent errors such as failed authentication or missing ACLs fail the task, so it shows up as `FAILED` in the REST API instead of retrying forever.
 
 ## Authentication Methods
 
@@ -394,6 +399,12 @@ Run `mvn clean install` to download all dependencies.
 - Verify the connector status via REST API
 - Check connector and task logs
 - Ensure topics exist and are accessible
+
+### Task fails with `TopicAuthorizationException` or `SaslAuthenticationException`
+The source credentials or ACLs are wrong. Fix them and restart the task; these errors are not retried.
+
+### Sends fail with an unknown or invalid partition
+`preserve.partitions=true` and the target topic has fewer partitions than the source topic. Add partitions to the target topic or set `preserve.partitions=false`.
 
 ## License
 

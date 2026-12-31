@@ -5,9 +5,13 @@ import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigDef.Importance;
 import org.apache.kafka.common.config.ConfigDef.Type;
 import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.common.config.types.Password;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 public class CustomSourceConnectorConfig extends AbstractConfig {
@@ -74,6 +78,10 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
     private static final String PRESERVE_TIMESTAMPS_DOC = "Preserve original message timestamps";
     private static final boolean PRESERVE_TIMESTAMPS_DEFAULT = true;
 
+    /** SASL mechanisms for which a JAAS config can be built from source.sasl.username/password. */
+    private static final List<String> USERNAME_PASSWORD_MECHANISMS =
+            Arrays.asList("PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512");
+
     public CustomSourceConnectorConfig(Map<?, ?> originals) {
         super(config(), originals);
         try {
@@ -108,8 +116,44 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                     "Max poll records must be positive");
         }
         
+        validateSaslCredentials();
+
         log.debug("Configuration validation: bootstrap.servers={}, source.topic={}, target.topic={}",
                 bootstrapServers, sourceTopic, getTargetTopic());
+    }
+
+    private void validateSaslCredentials() {
+        String username = getString(SOURCE_SASL_USERNAME_CONFIG);
+        String password = passwordValue(SOURCE_SASL_PASSWORD_CONFIG);
+        boolean hasUsername = username != null && !username.isEmpty();
+        boolean hasPassword = password != null && !password.isEmpty();
+
+        if (hasUsername != hasPassword) {
+            String missing = hasUsername ? SOURCE_SASL_PASSWORD_CONFIG : SOURCE_SASL_USERNAME_CONFIG;
+            throw new ConfigException(missing, null,
+                    SOURCE_SASL_USERNAME_CONFIG + " and " + SOURCE_SASL_PASSWORD_CONFIG + " must be set together");
+        }
+
+        // An explicit JAAS config wins, so the credentials are only used when it is absent
+        if (hasUsername && passwordValue(SOURCE_SASL_JAAS_CONFIG) == null) {
+            String mechanism = getSourceSaslMechanism();
+            if (mechanism == null || !USERNAME_PASSWORD_MECHANISMS.contains(mechanism.toUpperCase(Locale.ROOT))) {
+                throw new ConfigException(SOURCE_SASL_MECHANISM_CONFIG, mechanism,
+                        SOURCE_SASL_USERNAME_CONFIG + "/" + SOURCE_SASL_PASSWORD_CONFIG
+                                + " require " + SOURCE_SASL_MECHANISM_CONFIG + " to be one of "
+                                + USERNAME_PASSWORD_MECHANISMS + ", or set " + SOURCE_SASL_JAAS_CONFIG + " instead");
+            }
+        }
+    }
+
+    private String passwordValue(String key) {
+        Password password = getPassword(key);
+        return password == null ? null : password.value();
+    }
+
+    /** Escapes a value for use inside a double-quoted JAAS option. */
+    static String escapeJaasValue(String value) {
+        return value.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     public static ConfigDef config() {
@@ -255,33 +299,26 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
     }
 
     public String getSourceSaslJaasConfig() {
-        String jaasConfig = getPassword(SOURCE_SASL_JAAS_CONFIG) != null ? 
-               getPassword(SOURCE_SASL_JAAS_CONFIG).value() : null;
-        
-        if (jaasConfig == null) {
-            String username = getString(SOURCE_SASL_USERNAME_CONFIG);
-            String password = getPassword(SOURCE_SASL_PASSWORD_CONFIG) != null ?
-                    getPassword(SOURCE_SASL_PASSWORD_CONFIG).value() : null;
-            
-            if (username != null && password != null) {
-                String mechanism = getSourceSaslMechanism();
-                if ("PLAIN".equalsIgnoreCase(mechanism)) {
-                    jaasConfig = String.format(
-                        "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"%s\" password=\"%s\";",
-                        username, password);
-                    log.debug("Built JAAS config from username/password for PLAIN mechanism");
-                } else if ("SCRAM-SHA-256".equalsIgnoreCase(mechanism) || "SCRAM-SHA-512".equalsIgnoreCase(mechanism)) {
-                    jaasConfig = String.format(
-                        "org.apache.kafka.common.security.scram.ScramLoginModule required username=\"%s\" password=\"%s\";",
-                        username, password);
-                    log.debug("Built JAAS config from username/password for {} mechanism", mechanism);
-                }
-            }
+        String jaasConfig = passwordValue(SOURCE_SASL_JAAS_CONFIG);
+        if (jaasConfig != null) {
+            return jaasConfig;
         }
-        
-        return jaasConfig;
+
+        String username = getString(SOURCE_SASL_USERNAME_CONFIG);
+        String password = passwordValue(SOURCE_SASL_PASSWORD_CONFIG);
+        if (username == null || password == null) {
+            return null;
+        }
+
+        String mechanism = getSourceSaslMechanism().toUpperCase(Locale.ROOT);
+        String loginModule = "PLAIN".equals(mechanism)
+                ? "org.apache.kafka.common.security.plain.PlainLoginModule"
+                : "org.apache.kafka.common.security.scram.ScramLoginModule";
+        log.debug("Built JAAS config from username/password for {} mechanism", mechanism);
+        return String.format("%s required username=\"%s\" password=\"%s\";",
+                loginModule, escapeJaasValue(username), escapeJaasValue(password));
     }
-    
+
     public String getSourceSslTruststoreLocation() {
         return getString(SOURCE_SSL_TRUSTSTORE_LOCATION_CONFIG);
     }

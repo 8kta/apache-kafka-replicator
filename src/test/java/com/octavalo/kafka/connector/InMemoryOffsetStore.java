@@ -26,6 +26,10 @@ final class InMemoryOffsetStore implements OffsetStorageReader {
         }
     }
 
+    void put(Map<String, ?> sourcePartition, Map<String, ?> sourceOffset) {
+        stored.put(normalize(sourcePartition), normalize(sourceOffset));
+    }
+
     int size() {
         return stored.size();
     }
