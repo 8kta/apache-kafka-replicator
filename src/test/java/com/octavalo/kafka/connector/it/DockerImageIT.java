@@ -41,7 +41,9 @@ class DockerImageIT extends ReplicatorItSupport {
     static void startImage() {
         Path context = Paths.get(System.getProperty("docker.context", "target/docker"));
         assertTrue(Files.isRegularFile(context.resolve("Dockerfile")), "run mvn package first: " + context);
-        image = new ImageFromDockerfile("kafka-replicator-it", true).withFileFromPath(".", context);
+        // Same Kafka version as the test clusters (-Dit.kafka.image)
+        image = new ImageFromDockerfile("kafka-replicator-it", true).withFileFromPath(".", context)
+                .withBuildArg("KAFKA_IMAGE", IMAGE);
         worker = new GenericContainer<>(image)
                 .withNetwork(NETWORK)
                 .withNetworkAliases("connect-image")

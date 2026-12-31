@@ -1,6 +1,8 @@
 # Kafka Connect worker with the replicator plugin and a Prometheus metrics endpoint.
 # Built from target/docker by `mvn package` + `docker build -t kafka-replicator target/docker`.
-FROM apache/kafka:3.7.0
+# Any apache/kafka image from 3.7 on: docker build --build-arg KAFKA_IMAGE=apache/kafka:4.1.1 ...
+ARG KAFKA_IMAGE=apache/kafka:3.7.0
+FROM ${KAFKA_IMAGE}
 
 COPY --chown=appuser:appuser replicator/ /opt/connectors/kafka-replicator/
 COPY --chown=appuser:appuser jmx_prometheus_javaagent.jar jmx-exporter.yml /opt/jmx-exporter/

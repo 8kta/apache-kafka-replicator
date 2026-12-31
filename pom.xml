@@ -24,6 +24,7 @@
         <it.kafka.image>apache/kafka:3.7.0</it.kafka.image>
         <!-- Jar loaded into the Connect worker by the ITs; override with -Dit.connector.jar=... to test another build -->
         <jmx.exporter.version>1.0.1</jmx.exporter.version>
+        <it.excludes>**/*BenchmarkIT.java</it.excludes>
         <it.connector.jar>${project.build.directory}/${project.build.finalName}-jar-with-dependencies.jar</it.connector.jar>
     </properties>
 
@@ -240,6 +241,10 @@
                 <artifactId>maven-failsafe-plugin</artifactId>
                 <version>3.5.3</version>
                 <configuration>
+                    <!-- Benchmarks run only with -Pperformance -->
+                    <excludes>
+                        <exclude>${it.excludes}</exclude>
+                    </excludes>
                     <systemPropertyVariables>
                         <connector.jar>${it.connector.jar}</connector.jar>
                         <kafka.image>${it.kafka.image}</kafka.image>
@@ -257,4 +262,34 @@
             </plugin>
         </plugins>
     </build>
+
+    <profiles>
+        <!-- mvn verify -Pperformance: only the throughput and scale benchmarks -->
+        <profile>
+            <id>performance</id>
+            <properties>
+                <it.excludes>none</it.excludes>
+            </properties>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <configuration>
+                            <includes>
+                                <include>**/*BenchmarkIT.java</include>
+                            </includes>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <skipTests>true</skipTests>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
 </project>

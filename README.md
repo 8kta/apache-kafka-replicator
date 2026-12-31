@@ -594,6 +594,32 @@ The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Ka
 17c. Dedicated mode: two connectors defined in a `.properties` and a `.json` file are created at startup (one reading its topic from `${env:...}`) and replicate
 17d. Dedicated mode: an invalid connector file stops the container, and the log shows why
 
+### Performance and scale
+
+`mvn verify -Pperformance` runs only the benchmarks (`*BenchmarkIT`), which the normal build skips:
+- `ThroughputBenchmarkIT` copies the same topic with this connector and with MirrorMaker 2's `MirrorSourceConnector`, in the same Connect worker and with the same number of tasks (`-Dbench.records`, `-Dbench.record.bytes`, `-Dbench.partitions`, `-Dbench.tasks`).
+- `ScaleBenchmarkIT` replicates 300 topics × 3 partitions selected by a regex, translates 50 consumer groups, and adds 20 topics while running (`-Dscale.topics`, `-Dscale.partitions`, `-Dscale.groups`).
+
+Results on a 10-core laptop, Docker with 10 CPUs and 12 GB, single-broker clusters, Kafka 3.7, 8 partitions, 4 tasks, default settings for both:
+
+| 4,000,000 records × 512 bytes | Time | Records/s | MB/s |
+|---|---|---|---|
+| MirrorMaker 2 | 17.5 s | 229,000 | 112 |
+| This connector | 15.0 s | 266,000 | 130 |
+
+MirrorMaker 2 also writes offset syncs and checkpoints while copying (offset translation is off here for this connector), so part of the difference is work this run didn't ask the connector to do. Treat the numbers as a comparison on one machine, not as capacity figures.
+
+| Scale (300 topics × 3 partitions) | Time |
+|---|---|
+| Connector start until all 300 target topics exist | 0.6 s |
+| ... until all 3,000 records are copied | 4.3 s |
+| 50 consumer groups translated | 1.6 s |
+| 20 topics added while running, replicated (topic.poll.interval.ms=10000) | 6.1 s |
+
+### Kafka versions
+
+`scripts/test-kafka-versions.sh` runs the whole suite with brokers, Connect worker and Docker image on each Kafka version (`-Dit.kafka.image=apache/kafka:<version>` for a single run). Results are in `target/kafka-versions/summary.txt`.
+
 Run a single scenario:
 ```bash
 mvn verify -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false -Dit.test='ReplicatorIT#resumesAfterRestart'
