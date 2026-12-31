@@ -78,34 +78,47 @@ abstract class ReplicatorItSupport {
             .withListener("target:19092")
             .withEnv("CLUSTER_ID", Uuid.randomUuid().toString());
 
-    protected static final GenericContainer<?> CONNECT = new GenericContainer<>(IMAGE)
-            .withNetwork(NETWORK)
-            .withNetworkAliases("connect")
-            .dependsOn(SOURCE, TARGET)
-            .withExposedPorts(8083)
-            .withCopyFileToContainer(MountableFile.forHostPath(connectorJar()), "/opt/connectors/replicator/replicator.jar")
-            .withCreateContainerCmdModifier(cmd -> cmd.withEntrypoint("/bin/bash"))
-            .withCommand("-c", String.join("\n",
-                    "cat > /tmp/worker.properties <<'EOF'",
-                    "bootstrap.servers=target:19092",
-                    "group.id=replicator-it",
-                    "config.storage.topic=_connect-configs",
-                    "offset.storage.topic=_connect-offsets",
-                    "status.storage.topic=_connect-status",
-                    "config.storage.replication.factor=1",
-                    "offset.storage.replication.factor=1",
-                    "status.storage.replication.factor=1",
-                    "offset.flush.interval.ms=1000",
-                    // Worker defaults on purpose: the connector config must override them
-                    "key.converter=org.apache.kafka.connect.json.JsonConverter",
-                    "value.converter=org.apache.kafka.connect.json.JsonConverter",
-                    "plugin.path=/opt/connectors",
-                    "listeners=http://0.0.0.0:8083",
-                    "rest.advertised.host.name=connect",
-                    "EOF",
-                    "exec /opt/kafka/bin/connect-distributed.sh /tmp/worker.properties"))
-            .waitingFor(Wait.forHttp("/connector-plugins").forPort(8083).forStatusCode(200))
-            .withStartupTimeout(Duration.ofMinutes(3));
+    protected static final GenericContainer<?> CONNECT = newConnectWorker(connectorJar(), "connect", "replicator-it", "_connect");
+
+    /**
+     * A Kafka Connect worker (not started) on the shared network, storing its state in the target cluster and
+     * loading {@code jar} as its only plugin. Workers with the same group and storage prefix form one Connect
+     * cluster, so a new worker picks up the connectors and offsets of an old one.
+     */
+    protected static GenericContainer<?> newConnectWorker(Path jar, String alias, String groupId, String storagePrefix) {
+        return new GenericContainer<>(IMAGE)
+                .withNetwork(NETWORK)
+                .withNetworkAliases(alias)
+                .dependsOn(SOURCE, TARGET)
+                .withExposedPorts(8083)
+                .withCopyFileToContainer(MountableFile.forHostPath(jar), "/opt/connectors/replicator/replicator.jar")
+                .withCreateContainerCmdModifier(cmd -> cmd.withEntrypoint("/bin/bash"))
+                .withCommand("-c", String.join("\n",
+                        "cat > /tmp/worker.properties <<'EOF'",
+                        "bootstrap.servers=target:19092",
+                        "group.id=" + groupId,
+                        "config.storage.topic=" + storagePrefix + "-configs",
+                        "offset.storage.topic=" + storagePrefix + "-offsets",
+                        "status.storage.topic=" + storagePrefix + "-status",
+                        "config.storage.replication.factor=1",
+                        "offset.storage.replication.factor=1",
+                        "status.storage.replication.factor=1",
+                        "offset.flush.interval.ms=1000",
+                        // Worker defaults on purpose: the connector config must override them
+                        "key.converter=org.apache.kafka.connect.json.JsonConverter",
+                        "value.converter=org.apache.kafka.connect.json.JsonConverter",
+                        "plugin.path=/opt/connectors",
+                        "listeners=http://0.0.0.0:8083",
+                        "rest.advertised.host.name=" + alias,
+                        "EOF",
+                        "exec /opt/kafka/bin/connect-distributed.sh /tmp/worker.properties"))
+                .waitingFor(Wait.forHttp("/connector-plugins").forPort(8083).forStatusCode(200))
+                .withStartupTimeout(Duration.ofMinutes(3));
+    }
+
+    protected static ConnectRestClient restClient(GenericContainer<?> worker) {
+        return new ConnectRestClient("http://" + worker.getHost() + ":" + worker.getMappedPort(8083));
+    }
 
     static {
         // Singleton containers: started once, shared by every IT class, removed by Testcontainers at JVM exit
@@ -117,7 +130,7 @@ abstract class ReplicatorItSupport {
     protected static ConnectRestClient connect;
     private final List<String> connectorsToDelete = new ArrayList<>();
 
-    private static Path connectorJar() {
+    protected static Path connectorJar() {
         String configured = System.getProperty("connector.jar");
         Path jar = configured != null ? Paths.get(configured)
                 : Paths.get("target", "kafka-connector-1.0.0-jar-with-dependencies.jar");
@@ -130,7 +143,7 @@ abstract class ReplicatorItSupport {
 
     @BeforeAll
     static void connectWorkerHasPlugin() {
-        connect = new ConnectRestClient("http://" + CONNECT.getHost() + ":" + CONNECT.getMappedPort(8083));
+        connect = restClient(CONNECT);
         JsonNode plugins = connect.connectorPlugins();
         boolean found = false;
         for (JsonNode plugin : plugins) {
@@ -180,10 +193,15 @@ abstract class ReplicatorItSupport {
     }
 
     protected void waitForRunning(String name, int tasks) throws InterruptedException {
+        waitForRunning(connect, CONNECT, name, tasks);
+    }
+
+    protected static void waitForRunning(ConnectRestClient client, GenericContainer<?> worker, String name, int tasks)
+            throws InterruptedException {
         long deadline = System.currentTimeMillis() + 60_000;
         JsonNode status = null;
         while (System.currentTimeMillis() < deadline) {
-            status = connect.status(name);
+            status = client.status(name);
             if (status != null) {
                 for (JsonNode task : status.path("tasks")) {
                     if ("FAILED".equals(task.path("state").asText())) {
@@ -198,13 +216,18 @@ abstract class ReplicatorItSupport {
             }
             Thread.sleep(500);
         }
-        fail("connector " + name + " not RUNNING with " + tasks + " tasks; last status: " + status + "\n" + connectLogs());
+        fail("connector " + name + " not RUNNING with " + tasks + " tasks; last status: " + status + "\n" + connectLogs(worker));
     }
 
     protected JsonNode waitForFailedTask(String name, Duration timeout) throws InterruptedException {
+        return waitForFailedTask(connect, name, timeout);
+    }
+
+    protected static JsonNode waitForFailedTask(ConnectRestClient client, String name, Duration timeout)
+            throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeout.toMillis();
         while (System.currentTimeMillis() < deadline) {
-            JsonNode status = connect.status(name);
+            JsonNode status = client.status(name);
             if (status != null) {
                 for (JsonNode task : status.path("tasks")) {
                     if ("FAILED".equals(task.path("state").asText())) {
@@ -227,8 +250,12 @@ abstract class ReplicatorItSupport {
     }
 
     protected static String connectLogs() {
+        return connectLogs(CONNECT);
+    }
+
+    protected static String connectLogs(GenericContainer<?> worker) {
         // Skip REST access-log lines (status polling) and multi-line client config dumps
-        String[] lines = Arrays.stream(CONNECT.getLogs().split("\n"))
+        String[] lines = Arrays.stream(worker.getLogs().split("\n"))
                 .filter(line -> line.startsWith("[") && !line.contains("RestServer") && !line.contains("Config:"))
                 .toArray(String[]::new);
         int from = Math.max(0, lines.length - 80);

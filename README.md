@@ -397,6 +397,12 @@ To adapt this connector for specific requirements:
 4. **Add Dependencies**:
    - Update `pom.xml` with any additional libraries needed
 
+## Upgrading from the original version
+
+Offsets stored by the original version are read automatically, and its `source.topic`/`target.topic` settings keep working, so upgrading is a jar swap. One limitation comes from the original version itself: it stored an offset for only one partition per topic (the last one it read), so for multi-partition topics the other partitions start over from the earliest offset and their records are copied again once. Nothing is lost. Single-partition topics resume exactly.
+
+Also note that the source consumer group changes from `<source.group.id>-task-<n>` to `<source.group.id>`; the old groups can be deleted.
+
 ## Testing
 
 Run unit tests (fast, no Docker needed):
@@ -429,6 +435,16 @@ The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Ka
 11. Partition resizing, both for an existing smaller target topic and for partitions added to the source while running
 12. Config changes on the source topic are synced to the target topic
 13. Same cluster: topics are copied under a new name and the copies are not copied again; without renaming the connector fails clearly
+
+`SourceAuthenticationIT` uses a source cluster that requires SASL/PLAIN:
+
+6a. With the right credentials, records are replicated
+6b. A wrong password fails the task with an authentication error instead of retrying forever
+6c. With topic management on, a wrong password fails the connector itself at start, before anything is created
+
+`UpgradeIT` upgrades a running deployment from the original version (`src/test/resources/upgrade/kafka-connector-1.0.0-9a250b8.jar`, built from commit `9a250b8` on `main`): a Connect worker with the old jar replicates, is stopped, and a worker with the new jar joins the same Connect cluster and takes over:
+
+7. A single-partition topic resumes exactly (nothing lost or copied twice). A multi-partition topic loses nothing; the partition whose offset the old version kept resumes exactly, while the others start over (see *Upgrading from the original version*)
 
 Run a single scenario:
 ```bash
