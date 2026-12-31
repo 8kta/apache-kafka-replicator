@@ -54,6 +54,7 @@ apache-kafka-replicator/
 - **ACL sync**: Topic ACLs follow the topics to the target cluster (read-only on the copies)
 - **Heartbeats**: Replication liveness is measured end to end, even when topics are idle
 - **Monitoring**: Replication latency, throughput and lag per task and per source partition, over JMX and Prometheus
+- **Dedicated mode**: The Docker image creates connectors from config files at startup; no Connect REST calls needed
 - **Docker image**: A Connect worker with the plugin and a Prometheus endpoint, configured through environment variables
 
 ## Prerequisites
@@ -338,6 +339,24 @@ The worker is configured with `CONNECT_*` environment variables: strip the prefi
 
 Workers started with the same `CONNECT_GROUP_ID` and Kafka cluster form one Connect cluster. For a single-broker test cluster, also set `CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR=1` (and the same for `OFFSET` and `STATUS`). For exactly-once, set `CONNECT_EXACTLY_ONCE_SOURCE_SUPPORT=enabled`. Prometheus metrics are served on `METRICS_PORT` (default `9404`; set it empty to turn them off). The worker config is printed at startup, without settings whose name contains password, secret or jaas.
 
+#### Dedicated mode
+
+Put connector configs in `/etc/replicator/connectors` (or `REPLICATOR_CONNECTORS_DIR`) and the container creates or updates them once the worker is up; no REST calls needed. Each file is one connector:
+- `orders-dr.properties`: connector settings, named after the file unless it sets `name`
+- `payments.json`: the settings as a JSON object, or `{"name": "...", "config": {...}}`
+
+```bash
+docker run -d --name replicator -p 8083:8083 -p 9404:9404 \
+  -e CONNECT_BOOTSTRAP_SERVERS=target-kafka:9092 \
+  -e SOURCE_PASSWORD=... \
+  -v $PWD/connectors:/etc/replicator/connectors:ro \
+  kafka-replicator
+```
+- Values can come from the environment or files with `${env:SOURCE_PASSWORD}` or `${file:/run/secrets/source.properties:password}` (the image sets up Kafka's `EnvVarConfigProvider` and `FileConfigProvider`), so secrets stay out of the files.
+- If Connect rejects a config, the container stops with Connect's message, instead of running half configured.
+- Several containers with the same `CONNECT_GROUP_ID` and files form one Connect cluster and share the tasks; if one stops, the others take over its tasks.
+- Removing a file does not delete its connector; use `DELETE /connectors/<name>` for that.
+
 ## Monitoring
 
 Each task publishes JMX metrics in the `kafka.connect.replicator` domain:
@@ -565,6 +584,8 @@ The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Ka
 
 17. A worker configured only through environment variables replicates records, and its Prometheus endpoint reports the records, bytes, latency, lag and assigned partitions per task and partition
 17b. Heartbeats: with an idle topic, `last-heartbeat-age-ms` stays under 3 s; while the source broker is paused it climbs above 10 s, and it drops again once the broker is back
+17c. Dedicated mode: two connectors defined in a `.properties` and a `.json` file are created at startup (one reading its topic from `${env:...}`) and replicate
+17d. Dedicated mode: an invalid connector file stops the container, and the log shows why
 
 Run a single scenario:
 ```bash

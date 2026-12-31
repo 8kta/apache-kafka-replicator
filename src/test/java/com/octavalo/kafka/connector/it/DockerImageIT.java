@@ -9,6 +9,7 @@ import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.images.builder.ImageFromDockerfile;
+import org.testcontainers.images.builder.Transferable;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -33,13 +34,15 @@ import static org.junit.jupiter.api.Assertions.*;
 class DockerImageIT extends ReplicatorItSupport {
 
     private static GenericContainer<?> worker;
+    private static ImageFromDockerfile image;
     private static final HttpClient HTTP = HttpClient.newHttpClient();
 
     @BeforeAll
     static void startImage() {
         Path context = Paths.get(System.getProperty("docker.context", "target/docker"));
         assertTrue(Files.isRegularFile(context.resolve("Dockerfile")), "run mvn package first: " + context);
-        worker = new GenericContainer<>(new ImageFromDockerfile("kafka-replicator-it", true).withFileFromPath(".", context))
+        image = new ImageFromDockerfile("kafka-replicator-it", true).withFileFromPath(".", context);
+        worker = new GenericContainer<>(image)
                 .withNetwork(NETWORK)
                 .withNetworkAliases("connect-image")
                 .withEnv("CONNECT_BOOTSTRAP_SERVERS", "target:19092")
@@ -194,6 +197,82 @@ class DockerImageIT extends ReplicatorItSupport {
                     () -> sum(scrape(), age, connector) < 3000);
         } finally {
             client.deleteConnector(name);
+        }
+    }
+
+    /** A worker of the image in dedicated mode: its own Connect cluster, connectors from files. */
+    private static GenericContainer<?> dedicatedWorker(String group, Map<String, String> files) {
+        GenericContainer<?> container = new GenericContainer<>(image)
+                .withNetwork(NETWORK)
+                .withEnv("CONNECT_BOOTSTRAP_SERVERS", "target:19092")
+                .withEnv("CONNECT_GROUP_ID", group)
+                .withEnv("CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR", "1")
+                .withEnv("CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR", "1")
+                .withEnv("CONNECT_STATUS_STORAGE_REPLICATION_FACTOR", "1")
+                .withEnv("METRICS_PORT", "")
+                .withExposedPorts(8083);
+        files.forEach((name, content) -> container.withCopyToContainer(Transferable.of(content), "/etc/replicator/connectors/" + name));
+        return container;
+    }
+
+    @Test
+    @DisplayName("17c. Dedicated mode: connectors defined in files are created at startup, with ${env:...} values")
+    void dedicatedMode() throws Exception {
+        String id = uniqueId();
+        String first = "dedicated-a-" + id, second = "dedicated-b-" + id;
+        createTopic(SOURCE, first, 1);
+        createTopic(SOURCE, second, 1);
+        produce(SOURCE, numbered(first, 1, 0, 20));
+        produce(SOURCE, numbered(second, 1, 0, 30));
+
+        String common = "connector.class=" + CONNECTOR_CLASS + "\n"
+                + "source.bootstrap.servers=source:19092\n"
+                + "target.bootstrap.servers=target:19092\n"
+                + "key.converter=" + BYTE_ARRAY_CONVERTER + "\n"
+                + "value.converter=" + BYTE_ARRAY_CONVERTER + "\n"
+                + "header.converter=" + BYTE_ARRAY_CONVERTER + "\n";
+        Map<String, String> files = new HashMap<>();
+        files.put("orders.properties", common + "topics=${env:FIRST_TOPIC}\ntopic.rename.format=${topic}.dedicated\n");
+        files.put("payments.json", "{\"name\":\"payments-" + id + "\",\"config\":{"
+                + "\"connector.class\":\"" + CONNECTOR_CLASS + "\",\"source.bootstrap.servers\":\"source:19092\","
+                + "\"target.bootstrap.servers\":\"target:19092\",\"topics\":\"" + second + "\","
+                + "\"topic.rename.format\":\"${topic}.dedicated\",\"tasks.max\":1,"
+                + "\"key.converter\":\"" + BYTE_ARRAY_CONVERTER + "\",\"value.converter\":\"" + BYTE_ARRAY_CONVERTER + "\","
+                + "\"header.converter\":\"" + BYTE_ARRAY_CONVERTER + "\"}}");
+        GenericContainer<?> dedicated = dedicatedWorker("dedicated-" + id, files)
+                .withEnv("FIRST_TOPIC", first)
+                .waitingFor(Wait.forLogMessage(".*connector 'payments-" + id + "' created.*", 1))
+                .withStartupTimeout(Duration.ofMinutes(3));
+        try {
+            dedicated.start();
+            assertTrue(dedicated.getLogs().contains("connector 'orders' created from orders.properties"), dedicated.getLogs());
+            assertNoLossOrDuplicates(numbered(first, 1, 0, 20), consume(TARGET, first + ".dedicated", 20));
+            assertNoLossOrDuplicates(numbered(second, 1, 0, 30), consume(TARGET, second + ".dedicated", 30));
+            ConnectRestClient client = restClient(dedicated);
+            assertEquals("RUNNING", client.status("orders").path("connector").path("state").asText());
+        } finally {
+            dedicated.stop();
+        }
+    }
+
+    @Test
+    @DisplayName("17d. Dedicated mode: an invalid connector file stops the container with the reason")
+    void dedicatedModeRejectsBadConfig() throws Exception {
+        String id = uniqueId();
+        Map<String, String> files = new HashMap<>();
+        files.put("broken.properties", "connector.class=" + CONNECTOR_CLASS + "\nsource.bootstrap.servers=source:19092\n");
+        StringBuffer output = new StringBuffer();
+        GenericContainer<?> dedicated = dedicatedWorker("dedicated-bad-" + id, files)
+                .withLogConsumer(frame -> output.append(frame.getUtf8String()))
+                .withStartupCheckStrategy(new org.testcontainers.containers.startupcheck.OneShotStartupCheckStrategy()
+                        .withTimeout(Duration.ofMinutes(3)));
+        try {
+            assertThrows(Exception.class, dedicated::start, "the container must exit with an error");
+            String logs = output.toString();
+            assertTrue(logs.contains("Connector 'broken' from broken.properties was rejected"), logs);
+            assertTrue(logs.contains("key.converter must be set"), "Connect's validation message is shown:\n" + logs);
+        } finally {
+            dedicated.stop();
         }
     }
 }
