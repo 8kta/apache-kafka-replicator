@@ -30,3 +30,6 @@ buildNumber.properties
 .project
 
 .DS_Store
+
+# Test fixture: the original connector jar used by UpgradeIT
+!src/test/resources/upgrade/*.jar
