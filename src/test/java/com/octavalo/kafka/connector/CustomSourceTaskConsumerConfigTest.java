@@ -150,4 +150,26 @@ class CustomSourceTaskConsumerConfigTest {
         assertTrue(mockingDetails(support.lastConsumer()).getInvocations().stream()
                 .anyMatch(i -> i.getMethod().getName().equals("close")), "consumer was not closed");
     }
+
+    @Test
+    @DisplayName("Metadata refresh follows topic.poll.interval.ms so new source partitions are noticed quickly")
+    void metadataMaxAgeFollowsTopicPollInterval() {
+        props.put("topic.poll.interval.ms", "5000");
+        assertEquals("5000", str(startAndCaptureConfig(), ConsumerConfig.METADATA_MAX_AGE_CONFIG));
+    }
+
+    @Test
+    @DisplayName("source.consumer.* settings are passed to the consumer, except the ones the replicator manages")
+    void consumerOverrides() {
+        props.put("source.consumer.fetch.max.bytes", "1048576");
+        props.put("source.consumer.metadata.max.age.ms", "1000");
+        props.put("source.consumer.enable.auto.commit", "true");
+        props.put("source.consumer.group.id", "hijacked");
+
+        Map<String, Object> config = startAndCaptureConfig();
+        assertEquals("1048576", str(config, "fetch.max.bytes"));
+        assertEquals("1000", str(config, ConsumerConfig.METADATA_MAX_AGE_CONFIG));
+        assertEquals("false", str(config, ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG));
+        assertEquals(GROUP_ID, str(config, ConsumerConfig.GROUP_ID_CONFIG));
+    }
 }

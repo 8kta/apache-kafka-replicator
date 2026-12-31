@@ -114,7 +114,11 @@ final class TaskTestSupport implements AutoCloseable {
     // ---------------------------------------------------------------- records
 
     static ConsumerRecord<byte[], byte[]> record(int partition, long offset, String key, String value) {
-        return new ConsumerRecord<>(SOURCE_TOPIC, partition, offset, key == null ? null : bytes(key),
+        return record(SOURCE_TOPIC, partition, offset, key, value);
+    }
+
+    static ConsumerRecord<byte[], byte[]> record(String topic, int partition, long offset, String key, String value) {
+        return new ConsumerRecord<>(topic, partition, offset, key == null ? null : bytes(key),
                 value == null ? null : bytes(value));
     }
 

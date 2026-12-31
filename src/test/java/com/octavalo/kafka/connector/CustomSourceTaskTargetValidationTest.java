@@ -32,7 +32,10 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.Mockito.*;
 
-/** BUG-7: with preserve.partitions=true a too-small target topic must fail the task, not stall it. */
+/**
+ * BUG-7: a missing or too-small target topic must never make the task stall silently. When the connector
+ * manages target topics (topic.auto.create / topic.auto.resize) the task waits for it; otherwise it fails.
+ */
 class CustomSourceTaskTargetValidationTest {
 
     private TaskTestSupport support;
@@ -106,12 +109,13 @@ class CustomSourceTaskTargetValidationTest {
     }
 
     @Test
-    @DisplayName("With preserve.partitions=false nothing is checked")
-    void noCheckWhenPartitionsAreNotPreserved() throws InterruptedException {
+    @DisplayName("With preserve.partitions=false only the target topic's existence matters, not its size")
+    void partitionCountIgnoredWhenPartitionsAreNotPreserved() throws InterruptedException {
         props.put("preserve.partitions", "false");
+        targetHasPartitions(1);
         CustomSourceTask task = start();
         assertNotNull(assignAndPoll(task, 0, 1, 2));
-        assertEquals(0, adminsCreated.get());
+        verify(support.lastConsumer(), never()).pause(anyCollection());
     }
 
     @Test
@@ -124,8 +128,9 @@ class CustomSourceTaskTargetValidationTest {
     }
 
     @Test
-    @DisplayName("[BUG-7] A target topic with too few partitions fails the task with a clear error")
+    @DisplayName("[BUG-7] With topic.auto.resize=false a target topic with too few partitions fails the task")
     void tooFewPartitionsFailsTask() {
+        props.put("topic.auto.resize", "false");
         targetHasPartitions(1);
         CustomSourceTask task = start();
 
@@ -140,6 +145,7 @@ class CustomSourceTaskTargetValidationTest {
     @Test
     @DisplayName("[BUG-7] After rejecting an assignment, later polls keep failing and return no records")
     void failureIsSticky() {
+        props.put("topic.auto.resize", "false");
         targetHasPartitions(1);
         CustomSourceTask task = start();
         assertThrows(ConnectException.class, () -> assignAndPoll(task, 0, 1, 2));
@@ -147,8 +153,9 @@ class CustomSourceTaskTargetValidationTest {
     }
 
     @Test
-    @DisplayName("[BUG-7] A missing target topic fails the task and says so")
+    @DisplayName("[BUG-7] With topic.auto.create=false a missing target topic fails the task and says so")
     void missingTargetTopicFailsTask() {
+        props.put("topic.auto.create", "false");
         targetTopicMissing();
         CustomSourceTask task = start();
         ConnectException e = assertThrows(ConnectException.class, () -> assignAndPoll(task, 0));
@@ -193,6 +200,94 @@ class CustomSourceTaskTargetValidationTest {
         CustomSourceTask task = start();
         task.stop();
         verify(admin).close(any(Duration.class));
+    }
+
+    // ------------------------------------------------------------------ waiting for the connector
+
+    private final java.util.concurrent.atomic.AtomicLong now = new java.util.concurrent.atomic.AtomicLong(1_000_000L);
+
+    private CustomSourceTask startWithClock() {
+        CustomSourceTask task = new CustomSourceTask();
+        task.setClock(now::get);
+        task.setTargetAdminFactory(p -> {
+            adminsCreated.incrementAndGet();
+            return admin;
+        });
+        org.apache.kafka.connect.source.SourceTaskContext context = mock(org.apache.kafka.connect.source.SourceTaskContext.class);
+        when(context.offsetStorageReader()).thenReturn(support.offsetStore);
+        task.initialize(context);
+        task.start(props);
+        return task;
+    }
+
+    @Test
+    @DisplayName("With topic.auto.resize, partitions beyond the target topic are paused, then resumed once it is expanded")
+    void tooSmallTargetIsWaitedForWhenConnectorResizes() throws InterruptedException {
+        targetHasPartitions(1, 1, 3);   // assignment check (refresh), first recheck, second recheck
+        CustomSourceTask task = startWithClock();
+        KafkaConsumer<byte[], byte[]> consumer = support.lastConsumer();
+
+        support.triggerAssignment(consumer, partitions(0, 1, 2));
+        verify(consumer).pause(anyCollection());
+
+        now.addAndGet(CustomSourceTask.PENDING_CHECK_INTERVAL_MS);
+        task.poll();                    // still 1 partition: keeps waiting, no failure
+        verify(consumer, never()).resume(anyCollection());
+
+        now.addAndGet(CustomSourceTask.PENDING_CHECK_INTERVAL_MS);
+        task.poll();                    // expanded to 3: resumes
+        verify(consumer).resume(anyCollection());
+    }
+
+    @Test
+    @DisplayName("With topic.auto.create, a missing target topic is waited for instead of failing")
+    void missingTargetIsWaitedForWhenConnectorCreates() throws InterruptedException {
+        targetTopicMissing();
+        CustomSourceTask task = startWithClock();
+        KafkaConsumer<byte[], byte[]> consumer = support.lastConsumer();
+
+        support.triggerAssignment(consumer, partitions(0));
+        verify(consumer).pause(anyCollection());
+
+        targetHasPartitions(3);         // the connector created it
+        now.addAndGet(CustomSourceTask.PENDING_CHECK_INTERVAL_MS);
+        task.poll();
+        verify(consumer).resume(anyCollection());
+    }
+
+    @Test
+    @DisplayName("Waiting gives up after 2 x topic.poll.interval.ms + 60 s and fails the task with a clear error")
+    void waitingTimesOut() throws InterruptedException {
+        props.put("topic.poll.interval.ms", "10000");
+        targetHasPartitions(1);
+        CustomSourceTask task = startWithClock();
+        support.triggerAssignment(support.lastConsumer(), partitions(0, 1, 2));
+
+        now.addAndGet(2 * 10_000 + 60_000);
+        ConnectException e = assertThrows(ConnectException.class, task::poll);
+        assertTrue(e.getMessage().contains("has 1 partition(s)"), e.getMessage());
+        assertTrue(e.getMessage().contains("did not fix this within 80 s"), e.getMessage());
+    }
+
+    @Test
+    @DisplayName("Revoked partitions stop being waited for")
+    void revokedPartitionsAreForgotten() throws InterruptedException {
+        props.put("topic.poll.interval.ms", "10000");
+        targetHasPartitions(1);
+        CustomSourceTask task = startWithClock();
+        KafkaConsumer<byte[], byte[]> consumer = support.lastConsumer();
+        support.triggerAssignment(consumer, partitions(0, 1, 2));
+
+        for (org.mockito.invocation.Invocation invocation : mockingDetails(consumer).getInvocations()) {
+            for (Object argument : invocation.getArguments()) {
+                if (argument instanceof org.apache.kafka.clients.consumer.ConsumerRebalanceListener) {
+                    ((org.apache.kafka.clients.consumer.ConsumerRebalanceListener) argument)
+                            .onPartitionsRevoked(new ArrayList<>(partitions(0, 1, 2)));
+                }
+            }
+        }
+        now.addAndGet(200_000);
+        assertDoesNotThrow(task::poll, "nothing is pending any more, so nothing can time out");
     }
 
     private static void invokeListenerAgain(KafkaConsumer<byte[], byte[]> consumer,

@@ -9,11 +9,16 @@ import org.apache.kafka.common.config.types.Password;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 public class CustomSourceConnectorConfig extends AbstractConfig {
 
@@ -23,10 +28,60 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
     private static final String SOURCE_BOOTSTRAP_SERVERS_DOC = "Source Kafka cluster bootstrap servers";
 
     public static final String SOURCE_TOPIC_CONFIG = "source.topic";
-    private static final String SOURCE_TOPIC_DOC = "Source Kafka topic to replicate from";
+    private static final String SOURCE_TOPIC_DOC = "A single source topic to replicate (kept for compatibility; "
+            + "same as topics=<name>)";
 
     public static final String TARGET_TOPIC_CONFIG = "target.topic";
-    private static final String TARGET_TOPIC_DOC = "Target Kafka topic to replicate to (defaults to source topic name if not specified)";
+    private static final String TARGET_TOPIC_DOC = "Target topic name for source.topic (kept for compatibility). "
+            + "Only valid with source.topic alone; use topic.rename.format otherwise";
+
+    public static final String TOPICS_CONFIG = "topics";
+    private static final String TOPICS_DOC = "Comma-separated list of source topic names to replicate";
+
+    public static final String TOPICS_REGEX_CONFIG = "topics.regex";
+    private static final String TOPICS_REGEX_DOC = "Java regular expression; every source topic whose whole name "
+            + "matches is replicated. New matching topics are picked up every topic.poll.interval.ms";
+
+    public static final String TOPICS_EXCLUDE_CONFIG = "topics.exclude";
+    private static final String TOPICS_EXCLUDE_DOC = "Comma-separated list of regular expressions; matching topics "
+            + "are never replicated, even if listed in topics or matched by topics.regex. Internal topics "
+            + "(__*, _connect*, connect-configs/offsets/status, _schemas, _confluent*) are always excluded "
+            + "unless named explicitly in topics or source.topic";
+
+    public static final String TOPIC_RENAME_FORMAT_CONFIG = "topic.rename.format";
+    public static final String TOPIC_PLACEHOLDER = "${topic}";
+    private static final String TOPIC_RENAME_FORMAT_DOC = "Name of the target topic; " + "${topic}"
+            + " is replaced by the source topic name, e.g. ${topic}.replica";
+
+    public static final String TOPIC_POLL_INTERVAL_MS_CONFIG = "topic.poll.interval.ms";
+    private static final String TOPIC_POLL_INTERVAL_MS_DOC = "How often the connector looks for new or removed "
+            + "source topics and, when a target cluster is configured, creates, expands and syncs target topics";
+    private static final long TOPIC_POLL_INTERVAL_MS_DEFAULT = 120_000L;
+
+    public static final String TOPIC_AUTO_CREATE_CONFIG = "topic.auto.create";
+    private static final String TOPIC_AUTO_CREATE_DOC = "Create missing target topics with the source topic's "
+            + "partition count, replication factor and topic-level configs. Requires target.bootstrap.servers";
+
+    public static final String TOPIC_AUTO_RESIZE_CONFIG = "topic.auto.resize";
+    private static final String TOPIC_AUTO_RESIZE_DOC = "With preserve.partitions=true, add partitions to a target "
+            + "topic that has fewer partitions than its source topic. Requires target.bootstrap.servers";
+
+    public static final String TOPIC_CONFIG_SYNC_CONFIG = "topic.config.sync";
+    private static final String TOPIC_CONFIG_SYNC_DOC = "Copy topic-level config overrides from source topics to "
+            + "target topics, checking every topic.poll.interval.ms. Requires target.bootstrap.servers";
+
+    public static final String TOPIC_CONFIG_SYNC_EXCLUDE_CONFIG = "topic.config.sync.exclude";
+    private static final String TOPIC_CONFIG_SYNC_EXCLUDE_DOC = "Comma-separated topic config names that are never "
+            + "copied to target topics, in addition to the built-in cluster-specific ones";
+
+    public static final String TOPIC_REPLICATION_FACTOR_CONFIG = "topic.replication.factor";
+    private static final String TOPIC_REPLICATION_FACTOR_DOC = "Replication factor for created target topics. "
+            + "-1 (default) uses the source topic's replication factor, capped at the number of target brokers";
+
+    public static final String TOPIC_TIMESTAMP_TYPE_CONFIG = "topic.timestamp.type";
+    private static final String TOPIC_TIMESTAMP_TYPE_DOC = "message.timestamp.type for created target topics "
+            + "(CreateTime or LogAppendTime). Unset (default) copies the source topic's setting. When set, it is "
+            + "also enforced by config sync";
 
     public static final String SOURCE_GROUP_ID_CONFIG = "source.group.id";
     private static final String SOURCE_GROUP_ID_DOC = "Consumer group ID for source cluster";
@@ -86,6 +141,9 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
             + "Client settings for this check (security, SASL, SSL) are taken from properties prefixed with '"
             + "target.admin.', e.g. target.admin.security.protocol.";
 
+    /** Prefix for extra source consumer settings, passed through with the prefix removed. */
+    public static final String SOURCE_CONSUMER_PREFIX = "source.consumer.";
+
     /** Prefix for client properties passed to the Admin client used to inspect the target cluster. */
     public static final String TARGET_ADMIN_PREFIX = "target.admin.";
 
@@ -111,11 +169,8 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                     "Bootstrap servers cannot be null or empty");
         }
         
-        String sourceTopic = getSourceTopic();
-        if (sourceTopic == null || sourceTopic.trim().isEmpty()) {
-            throw new ConfigException(SOURCE_TOPIC_CONFIG, sourceTopic, 
-                    "Source topic cannot be null or empty");
-        }
+        validateTopicSelection();
+        validateTopicManagement();
         
         if (getPollTimeoutMs() < 0) {
             throw new ConfigException(POLL_TIMEOUT_MS_CONFIG, getPollTimeoutMs(), 
@@ -129,8 +184,69 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
         
         validateSaslCredentials();
 
-        log.debug("Configuration validation: bootstrap.servers={}, source.topic={}, target.topic={}",
-                bootstrapServers, sourceTopic, getTargetTopic());
+        log.debug("Configuration validation: bootstrap.servers={}, topics={}, topics.regex={}",
+                bootstrapServers, getTopics(), getString(TOPICS_REGEX_CONFIG));
+    }
+
+    private void validateTopicSelection() {
+        boolean hasRegex = getTopicsRegex() != null; // also checks the regex compiles
+        List<String> topics = getTopics();
+        if (topics.isEmpty() && !hasRegex) {
+            throw new ConfigException(TOPICS_CONFIG, getList(TOPICS_CONFIG),
+                    "No topics selected: set " + SOURCE_TOPIC_CONFIG + ", " + TOPICS_CONFIG + " or " + TOPICS_REGEX_CONFIG);
+        }
+        getTopicsExclude(); // checks every pattern compiles
+
+        String legacyTarget = getLegacyTargetTopic();
+        String format = getTopicRenameFormat();
+        if (legacyTarget != null) {
+            boolean singleLegacyTopic = !blank(getString(SOURCE_TOPIC_CONFIG))
+                    && getList(TOPICS_CONFIG).isEmpty() && !hasRegex;
+            if (!singleLegacyTopic) {
+                throw new ConfigException(TARGET_TOPIC_CONFIG, legacyTarget, TARGET_TOPIC_CONFIG + " only works with "
+                        + SOURCE_TOPIC_CONFIG + " alone; use " + TOPIC_RENAME_FORMAT_CONFIG + " with "
+                        + TOPICS_CONFIG + " or " + TOPICS_REGEX_CONFIG);
+            }
+            if (!TOPIC_PLACEHOLDER.equals(format)) {
+                throw new ConfigException(TARGET_TOPIC_CONFIG, legacyTarget,
+                        "set either " + TARGET_TOPIC_CONFIG + " or " + TOPIC_RENAME_FORMAT_CONFIG + ", not both");
+            }
+        }
+        if (blank(format)) {
+            throw new ConfigException(TOPIC_RENAME_FORMAT_CONFIG, format, "must not be empty");
+        }
+        if (!format.contains(TOPIC_PLACEHOLDER) && (hasRegex || topics.size() > 1)) {
+            throw new ConfigException(TOPIC_RENAME_FORMAT_CONFIG, format, "must contain " + TOPIC_PLACEHOLDER
+                    + " when more than one topic can be replicated, otherwise all topics would be written to one target topic");
+        }
+    }
+
+    private void validateTopicManagement() {
+        if (getLong(TOPIC_POLL_INTERVAL_MS_CONFIG) < 1000) {
+            throw new ConfigException(TOPIC_POLL_INTERVAL_MS_CONFIG, getLong(TOPIC_POLL_INTERVAL_MS_CONFIG),
+                    "must be at least 1000 ms");
+        }
+        int replicationFactor = getInt(TOPIC_REPLICATION_FACTOR_CONFIG);
+        if (replicationFactor == 0 || replicationFactor < -1) {
+            throw new ConfigException(TOPIC_REPLICATION_FACTOR_CONFIG, replicationFactor, "must be -1 or at least 1");
+        }
+        String timestampType = getString(TOPIC_TIMESTAMP_TYPE_CONFIG);
+        if (timestampType != null && !"CreateTime".equals(timestampType) && !"LogAppendTime".equals(timestampType)) {
+            throw new ConfigException(TOPIC_TIMESTAMP_TYPE_CONFIG, timestampType, "must be CreateTime or LogAppendTime");
+        }
+        // These are on by default and silently inactive without a target cluster, but asking for them
+        // explicitly without one is a mistake worth reporting
+        if (getTargetBootstrapServers() == null) {
+            for (String key : Arrays.asList(TOPIC_AUTO_CREATE_CONFIG, TOPIC_AUTO_RESIZE_CONFIG, TOPIC_CONFIG_SYNC_CONFIG)) {
+                if (originals().containsKey(key) && getBoolean(key)) {
+                    throw new ConfigException(key, true, key + "=true requires " + TARGET_BOOTSTRAP_SERVERS_CONFIG);
+                }
+            }
+        }
+    }
+
+    private static boolean blank(String value) {
+        return value == null || value.trim().isEmpty();
     }
 
     private void validateSaslCredentials() {
@@ -175,7 +291,8 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                         SOURCE_BOOTSTRAP_SERVERS_DOC)
                 .define(SOURCE_TOPIC_CONFIG,
                         Type.STRING,
-                        Importance.HIGH,
+                        null,
+                        Importance.MEDIUM,
                         SOURCE_TOPIC_DOC)
                 .define(TARGET_TOPIC_CONFIG,
                         Type.STRING,
@@ -257,6 +374,17 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                         PRESERVE_TIMESTAMPS_DEFAULT,
                         Importance.LOW,
                         PRESERVE_TIMESTAMPS_DOC)
+                .define(TOPICS_CONFIG, Type.LIST, "", Importance.HIGH, TOPICS_DOC)
+                .define(TOPICS_REGEX_CONFIG, Type.STRING, null, Importance.HIGH, TOPICS_REGEX_DOC)
+                .define(TOPICS_EXCLUDE_CONFIG, Type.LIST, "", Importance.MEDIUM, TOPICS_EXCLUDE_DOC)
+                .define(TOPIC_RENAME_FORMAT_CONFIG, Type.STRING, TOPIC_PLACEHOLDER, Importance.MEDIUM, TOPIC_RENAME_FORMAT_DOC)
+                .define(TOPIC_POLL_INTERVAL_MS_CONFIG, Type.LONG, TOPIC_POLL_INTERVAL_MS_DEFAULT, Importance.LOW, TOPIC_POLL_INTERVAL_MS_DOC)
+                .define(TOPIC_AUTO_CREATE_CONFIG, Type.BOOLEAN, true, Importance.MEDIUM, TOPIC_AUTO_CREATE_DOC)
+                .define(TOPIC_AUTO_RESIZE_CONFIG, Type.BOOLEAN, true, Importance.MEDIUM, TOPIC_AUTO_RESIZE_DOC)
+                .define(TOPIC_CONFIG_SYNC_CONFIG, Type.BOOLEAN, true, Importance.MEDIUM, TOPIC_CONFIG_SYNC_DOC)
+                .define(TOPIC_CONFIG_SYNC_EXCLUDE_CONFIG, Type.LIST, "", Importance.LOW, TOPIC_CONFIG_SYNC_EXCLUDE_DOC)
+                .define(TOPIC_REPLICATION_FACTOR_CONFIG, Type.INT, -1, Importance.LOW, TOPIC_REPLICATION_FACTOR_DOC)
+                .define(TOPIC_TIMESTAMP_TYPE_CONFIG, Type.STRING, null, Importance.LOW, TOPIC_TIMESTAMP_TYPE_DOC)
                 .define(TARGET_BOOTSTRAP_SERVERS_CONFIG,
                         Type.STRING,
                         null,
@@ -384,5 +512,118 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
         props.putAll(originalsWithPrefix(TARGET_ADMIN_PREFIX));
         props.put("bootstrap.servers", servers);
         return props;
+    }
+
+    // ------------------------------------------------------------------ topic selection
+
+    /** Literal source topics: source.topic plus topics, in order, without duplicates or blanks. */
+    public List<String> getTopics() {
+        Set<String> topics = new LinkedHashSet<>();
+        String single = getString(SOURCE_TOPIC_CONFIG);
+        if (!blank(single)) {
+            topics.add(single.trim());
+        }
+        for (String topic : getList(TOPICS_CONFIG)) {
+            if (!blank(topic)) {
+                topics.add(topic.trim());
+            }
+        }
+        return new ArrayList<>(topics);
+    }
+
+    public Pattern getTopicsRegex() {
+        String regex = getString(TOPICS_REGEX_CONFIG);
+        if (blank(regex)) {
+            return null;
+        }
+        try {
+            return Pattern.compile(regex.trim());
+        } catch (PatternSyntaxException e) {
+            throw new ConfigException(TOPICS_REGEX_CONFIG, regex, "invalid regular expression: " + e.getDescription());
+        }
+    }
+
+    public List<Pattern> getTopicsExclude() {
+        List<Pattern> patterns = new ArrayList<>();
+        for (String regex : getList(TOPICS_EXCLUDE_CONFIG)) {
+            if (blank(regex)) {
+                continue;
+            }
+            try {
+                patterns.add(Pattern.compile(regex.trim()));
+            } catch (PatternSyntaxException e) {
+                throw new ConfigException(TOPICS_EXCLUDE_CONFIG, regex, "invalid regular expression: " + e.getDescription());
+            }
+        }
+        return patterns;
+    }
+
+    /** target.topic when explicitly set, else null. */
+    public String getLegacyTargetTopic() {
+        String target = getString(TARGET_TOPIC_CONFIG);
+        return blank(target) ? null : target.trim();
+    }
+
+    public String getTopicRenameFormat() {
+        return getString(TOPIC_RENAME_FORMAT_CONFIG);
+    }
+
+    public long getTopicPollIntervalMs() {
+        return getLong(TOPIC_POLL_INTERVAL_MS_CONFIG);
+    }
+
+    // ------------------------------------------------------------------ target topic management
+
+    /** Whether the connector creates missing target topics (needs a target cluster). */
+    public boolean getTopicAutoCreate() {
+        return getTargetBootstrapServers() != null && getBoolean(TOPIC_AUTO_CREATE_CONFIG);
+    }
+
+    /** Whether the connector expands too-small target topics (needs a target cluster and preserve.partitions). */
+    public boolean getTopicAutoResize() {
+        return getTargetBootstrapServers() != null && getPreservePartitions() && getBoolean(TOPIC_AUTO_RESIZE_CONFIG);
+    }
+
+    /** Whether the connector copies topic configs to target topics (needs a target cluster). */
+    public boolean getTopicConfigSync() {
+        return getTargetBootstrapServers() != null && getBoolean(TOPIC_CONFIG_SYNC_CONFIG);
+    }
+
+    public List<String> getTopicConfigSyncExclude() {
+        return getList(TOPIC_CONFIG_SYNC_EXCLUDE_CONFIG);
+    }
+
+    public int getTopicReplicationFactor() {
+        return getInt(TOPIC_REPLICATION_FACTOR_CONFIG);
+    }
+
+    public String getTopicTimestampType() {
+        return getString(TOPIC_TIMESTAMP_TYPE_CONFIG);
+    }
+
+    /** Extra consumer settings from source.consumer.* (prefix removed). */
+    public Map<String, Object> getSourceConsumerOverrides() {
+        return originalsWithPrefix(SOURCE_CONSUMER_PREFIX);
+    }
+
+    /** Bootstrap servers and security settings shared by every client that talks to the source cluster. */
+    public Properties getSourceClientProperties() {
+        Properties props = new Properties();
+        props.put("bootstrap.servers", getSourceBootstrapServers());
+        props.put("security.protocol", getSourceSecurityProtocol());
+        putIfNotNull(props, "sasl.mechanism", getSourceSaslMechanism());
+        putIfNotNull(props, "sasl.jaas.config", getSourceSaslJaasConfig());
+        putIfNotNull(props, "ssl.truststore.location", getSourceSslTruststoreLocation());
+        putIfNotNull(props, "ssl.truststore.password", getSourceSslTruststorePassword());
+        putIfNotNull(props, "ssl.keystore.location", getSourceSslKeystoreLocation());
+        putIfNotNull(props, "ssl.keystore.password", getSourceSslKeystorePassword());
+        putIfNotNull(props, "ssl.key.password", getSourceSslKeyPassword());
+        return props;
+    }
+
+    private static void putIfNotNull(Properties props, String key, String value) {
+        if (value != null) {
+            props.put(key, value);
+        }
     }
 }

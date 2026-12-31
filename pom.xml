@@ -95,6 +95,15 @@
             <scope>test</scope>
         </dependency>
 
+        <!-- MockAdminClient for unit tests of topic management -->
+        <dependency>
+            <groupId>org.apache.kafka</groupId>
+            <artifactId>kafka-clients</artifactId>
+            <version>${kafka.version}</version>
+            <classifier>test</classifier>
+            <scope>test</scope>
+        </dependency>
+
         <!-- End-to-end tests (mvn verify) -->
         <dependency>
             <groupId>org.testcontainers</groupId>

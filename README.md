@@ -33,7 +33,10 @@ apache-kafka-replicator/
 
 ## Features
 
-- **Cross-cluster replication**: Replicate data from one Kafka cluster to another
+- **Cross-cluster replication**: Replicate data from one Kafka cluster to another, or between topics of the same cluster
+- **Topic selection**: By name, regular expression and exclude list; new matching topics are picked up automatically
+- **Topic renaming**: Target topic names from a pattern such as `dc1.${topic}`
+- **Target topic management**: Missing target topics are created with the source's partitions, replication factor and configs; too-small topics are expanded; config changes are synced
 - **Preserve message integrity**: Maintains original keys, values, and headers
 - **Partition preservation**: Option to maintain source partition assignment
 - **Timestamp preservation**: Option to keep original message timestamps
@@ -98,7 +101,7 @@ preserve.timestamps=true
 
 **Required:**
 - `source.bootstrap.servers`: Bootstrap servers for the source Kafka cluster
-- `source.topic`: Source topic to replicate from
+- One or more of `source.topic`, `topics`, `topics.regex` (see topic selection below)
 
 **Converters (required for an exact copy):** the connector hands Kafka Connect raw bytes. Set these in the connector config, otherwise the worker's default converters (usually `JsonConverter`) wrap every key, value and header:
 ```properties
@@ -107,15 +110,33 @@ value.converter=org.apache.kafka.connect.converters.ByteArrayConverter
 header.converter=org.apache.kafka.connect.converters.ByteArrayConverter
 ```
 
-**Optional:**
-- `target.topic`: Target topic name (defaults to source topic name if not specified)
+**Topic selection and naming:**
+- `topics`: Comma-separated source topic names.
+- `topics.regex`: Java regular expression; every source topic whose whole name matches is replicated.
+- `topics.exclude`: Comma-separated regular expressions; matching topics are never replicated, even when listed or matched. Internal topics (`__*`, `_connect*`, `connect-configs/offsets/status`, `_schemas`, `_confluent*`) are always skipped unless named explicitly in `topics`.
+- `topic.rename.format`: Target topic name, with `${topic}` replaced by the source topic name (default `${topic}`), e.g. `dc1.${topic}`. Must contain `${topic}` when more than one topic can be replicated.
+- `topic.poll.interval.ms`: How often new, deleted or changed source topics are picked up (default `120000`). Tasks are reconfigured when the set of topics changes.
+- `source.topic` / `target.topic`: The original single-topic settings, still supported. `target.topic` only works with `source.topic` alone.
+
+**Target topic management** (active only when `target.bootstrap.servers` is set; enabling one explicitly without it is rejected):
+- `topic.auto.create`: Create missing target topics with the source's partition count, replication factor and topic-level configs (default `true`).
+- `topic.auto.resize`: With `preserve.partitions=true`, add partitions to target topics that have fewer than their source (default `true`). Partitions are never removed.
+- `topic.config.sync`: Copy topic-level config overrides from source to target topics every `topic.poll.interval.ms` (default `true`). Settings only set on the target are kept; a setting removed from the source is not removed from the target.
+- `topic.config.sync.exclude`: Extra config names never copied. Throttled-replica lists, `message.format.version`, `message.downconversion.enable` and `confluent.*` are never copied, and `min.insync.replicas` is skipped when it exceeds the target topic's replication factor.
+- `topic.replication.factor`: Replication factor for created topics (default `-1`: the source's, capped at the number of target brokers).
+- `topic.timestamp.type`: `CreateTime` or `LogAppendTime` for target topics (default: copy the source's setting). When set, config sync enforces it on existing topics too.
+- `target.bootstrap.servers`: Bootstrap servers of the target cluster. Also enables the task-side check: a task never writes to a missing or too-small target topic. When the connector is going to create or expand it, the affected partitions are paused until it has (at most `2 × topic.poll.interval.ms + 60 s`); otherwise the task fails with a clear error.
+- `target.admin.*`: Client settings for the target cluster, passed through with the prefix removed, e.g. `target.admin.security.protocol=SASL_SSL`, `target.admin.sasl.mechanism=PLAIN`, `target.admin.sasl.jaas.config=...`, `target.admin.ssl.truststore.location=...`.
+
+**Same cluster:** source and target may be the same Kafka cluster (detected by cluster ID, confirmed by shared topic IDs, so clusters with a copied cluster ID are still told apart). `topic.rename.format` must then change the topic name, otherwise the connector refuses to start, and topics the connector produces (anything matching the rename format) are never selected again, so copies are not copied.
+
+**Other options:**
 - `source.group.id`: Consumer group ID for source cluster (default: `kafka-replicator-connector`). All tasks of the connector join this one group, so the source partitions are split between them.
 - `poll.timeout.ms`: Timeout for polling source cluster (default: `1000`)
 - `max.poll.records`: Maximum records per poll (default: `500`)
-- `preserve.partitions`: Preserve source partition assignment (default: `true`). **The target topic must have at least as many partitions as the source topic.** Set `target.bootstrap.servers` so the connector can check this; without it, a too-small target topic makes the task stall on the first record for a missing partition (it stays `RUNNING`, stops copying and logs no error, because the Connect worker's producer waits indefinitely for that partition).
-- `target.bootstrap.servers`: Bootstrap servers of the target cluster (optional, recommended with `preserve.partitions=true`). Each task checks the target topic's partition count whenever it is assigned partitions and fails with a clear error if the topic is missing or too small. The check refreshes the count before failing, so expanding the target topic and restarting the task is enough.
-- `target.admin.*`: Client settings for that check, passed through with the prefix removed, e.g. `target.admin.security.protocol=SASL_SSL`, `target.admin.sasl.mechanism=PLAIN`, `target.admin.sasl.jaas.config=...`, `target.admin.ssl.truststore.location=...`. Only needed when the target cluster requires security. Set to `false` to let the target producer choose partitions.
+- `preserve.partitions`: Write each record to the same partition number it had in the source (default: `true`). The target topic needs at least as many partitions as the source; with `target.bootstrap.servers` set the connector expands it or the task fails clearly, without it a too-small target topic makes the task stall silently (it stays `RUNNING` and logs nothing, because the worker's producer waits indefinitely for the partition). Set to `false` to let the target producer choose partitions.
 - `preserve.timestamps`: Preserve original message timestamps (default: `true`)
+- `source.consumer.*`: Extra source consumer settings, prefix removed, e.g. `source.consumer.fetch.max.bytes`. `group.id`, `enable.auto.commit` and the deserializers are managed by the connector and can't be overridden. `metadata.max.age.ms` defaults to `topic.poll.interval.ms` (at most 5 min) so new source partitions are noticed quickly.
 
 **Security Configuration:**
 - `source.security.protocol`: Security protocol - PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL (default: `PLAINTEXT`)
@@ -275,12 +296,13 @@ curl -X PUT http://localhost:8083/connectors/kafka-replicator-connector/resume
 
 ## How It Works
 
-1. **Consumer Setup**: The connector creates a Kafka consumer that connects to the source cluster
-2. **Task Distribution**: Every task subscribes to the source topic in the same consumer group (`source.group.id`), so each source partition is read by exactly one task
-3. **Offset Management**: Progress is stored in Kafka Connect's offset storage, one entry per source partition (`{source_topic, source_partition}` → `{offset}`). When a task is assigned a partition it resumes from the stored offset; partitions without one start from the earliest offset. Offsets written by earlier versions of the connector (`{source_topic}` → `{partition_N}`) are still read, so upgrading does not re-copy the topic
-4. **Message Polling**: Continuously polls messages from the source topic
-5. **Data Preservation**: Maintains message keys, values, headers, partitions (optional), and timestamps (optional). Source records without a timestamp get one assigned by the target producer
-6. **Production**: Produces messages to the target cluster via Kafka Connect framework
+1. **Topic Discovery**: The connector selects source topics (`topics`, `topics.regex`, `topics.exclude`) and checks again every `topic.poll.interval.ms`. When the set changes it reconfigures the tasks
+2. **Target Topics**: With `target.bootstrap.servers` set, the connector creates, expands and syncs the target topics before tasks write to them, and again on every check. This runs only in the connector, so tasks never race on topic changes
+3. **Task Distribution**: Every task subscribes to the selected topics in the same consumer group (`source.group.id`), so each source partition is read by exactly one task
+4. **Offset Management**: Progress is stored in Kafka Connect's offset storage, one entry per source partition (`{source_topic, source_partition}` → `{offset}`). When a task is assigned a partition it resumes from the stored offset; partitions without one start from the earliest offset. Offsets written by earlier versions of the connector (`{source_topic}` → `{partition_N}`) are still read, so upgrading does not re-copy the topic
+5. **Message Polling**: Continuously polls messages from the source topics
+6. **Data Preservation**: Maintains message keys, values, headers, partitions (optional), and timestamps (optional). Source records without a timestamp get one assigned by the target producer
+7. **Production**: Produces messages to the target topics (named by `topic.rename.format`) via the Kafka Connect framework
 
 **Delivery guarantee:** at-least-once. After a restart or a rebalance between tasks, a few records that were sent but whose offsets were not yet committed by Kafka Connect may be replicated again.
 
@@ -387,13 +409,26 @@ Run unit tests plus the end-to-end tests (needs Docker, takes a few minutes):
 mvn verify
 ```
 
-The end-to-end tests (`src/test/java/.../it/ReplicatorIT.java`) start two Kafka clusters and a Kafka Connect worker in Docker with Testcontainers, load the packaged connector jar into the worker, and drive it through the REST API. They check:
+The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Kafka Connect worker in Docker with Testcontainers (once, shared by all test classes), load the packaged connector jar into the worker, and drive it through the REST API.
+
+`ReplicatorIT` checks record replication:
 
 1. Keys, values, headers, timestamps, null keys and tombstones are copied unchanged, in the same partition and order
 2. With `preserve.partitions` / `preserve.timestamps` off, the target producer picks the partition and timestamp
 3. With `tasks.max=3` on a 6-partition topic, every record arrives exactly once
 4. After restarting the connector mid-stream, nothing is lost or duplicated
-5. A smaller target topic with `preserve.partitions=true` and `target.bootstrap.servers` set fails the task with a clear error and writes nothing
+5. A smaller target topic with `preserve.partitions=true`, `target.bootstrap.servers` set and `topic.auto.resize=false` fails the task with a clear error and writes nothing
+
+`TopicManagementIT` checks one feature per test:
+
+6. Topic selection: `topics.regex` picks matching topics; excluded and non-matching topics are not replicated
+7. Topics created after the connector started are picked up
+8. `topic.rename.format` names the target topics
+9. Automatic topic creation copies partitions, replication factor and topic configs
+10. `topic.timestamp.type=LogAppendTime` is applied to created topics
+11. Partition resizing, both for an existing smaller target topic and for partitions added to the source while running
+12. Config changes on the source topic are synced to the target topic
+13. Same cluster: topics are copied under a new name and the copies are not copied again; without renaming the connector fails clearly
 
 Run a single scenario:
 ```bash
@@ -437,7 +472,13 @@ The source credentials or ACLs are wrong. Fix them and restart the task; these e
 Check whether `preserve.partitions=true` and the target topic has fewer partitions than the source topic. The task is blocked waiting for a target partition that does not exist. Add partitions to the target topic (the task continues on its own) or set `preserve.partitions=false`. Set `target.bootstrap.servers` to turn this silent stall into a clear task failure.
 
 ### Task fails with "Target topic '...' has N partition(s)" or "does not exist"
-The partition check (`target.bootstrap.servers`) found that the target topic is missing or smaller than the source topic. Create or expand the target topic, then restart the task.
+The target topic is missing or smaller than the source topic, and either automatic creation/resizing is off or the connector could not fix it in time (the message says which). Check the connector log for topic creation errors, often missing `Create`/`Alter` ACLs on the target cluster for the `target.admin.*` principal. Create or expand the target topic, then restart the task.
+
+### Connector fails with "Source and target are the same Kafka cluster"
+Both bootstrap addresses lead to one cluster and `topic.rename.format` keeps topic names unchanged, which would copy every topic onto itself. Set a format that changes the name, e.g. `${topic}.replica`.
+
+### A new source topic is not replicated
+New topics are picked up every `topic.poll.interval.ms` (default 2 minutes). Check that the name matches `topics`/`topics.regex`, is not matched by `topics.exclude`, is not an internal topic, and (on a single cluster) does not match `topic.rename.format`.
 
 ### Replicated messages are wrapped in JSON or base64
 The connector is using the worker's default converters. Set `key.converter`, `value.converter` and `header.converter` to `org.apache.kafka.connect.converters.ByteArrayConverter` in the connector config.
