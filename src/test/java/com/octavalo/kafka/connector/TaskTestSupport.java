@@ -76,7 +76,16 @@ final class TaskTestSupport implements AutoCloseable {
     }
 
     CustomSourceTask startTask(Map<String, String> props) {
+        return startTask(props, null);
+    }
+
+    /** Starts a task whose target-cluster Admin client comes from {@code adminFactory} (if not null). */
+    CustomSourceTask startTask(Map<String, String> props,
+                               java.util.function.Function<java.util.Properties, org.apache.kafka.clients.admin.Admin> adminFactory) {
         CustomSourceTask task = new CustomSourceTask();
+        if (adminFactory != null) {
+            task.setTargetAdminFactory(adminFactory);
+        }
         SourceTaskContext context = mock(SourceTaskContext.class);
         when(context.offsetStorageReader()).thenReturn(offsetStore);
         task.initialize(context);

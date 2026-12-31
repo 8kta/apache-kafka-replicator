@@ -18,7 +18,6 @@ import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.testcontainers.containers.GenericContainer;
@@ -162,7 +161,8 @@ class ReplicatorIT {
         sent.add(new ProducerRecord<>(source, 1, baseTimestamp + 101, bytes("deleted-key"), (byte[]) null)); // tombstone
         produce(SOURCE, sent);
 
-        startConnector(source, target, 1, Collections.emptyMap());
+        // Also exercises the target partition check passing against a real cluster
+        startConnector(source, target, 1, Collections.singletonMap("target.bootstrap.servers", "target:19092"));
         List<ConsumerRecord<byte[], byte[]>> received = consume(TARGET, target, sent.size());
 
         assertEquals(sent.size(), received.size(), "record count");
@@ -260,9 +260,6 @@ class ReplicatorIT {
     }
 
     @Test
-    @Disabled("BUG-7: the task stalls instead of failing. The worker producer waits forever "
-            + "(max.block.ms=Long.MAX_VALUE) for the missing target partition, so the task stays RUNNING, "
-            + "copies nothing and logs nothing. Needs a fix that can see the target topic's partition count.")
     @DisplayName("5. preserve.partitions with a smaller target topic fails the task with a clear error")
     void smallerTargetTopicFailsTask() throws Exception {
         String source = topic("small-src"), target = topic("small-tgt");
@@ -270,12 +267,17 @@ class ReplicatorIT {
         createTopic(TARGET, target, 1);
         produce(SOURCE, numbered(source, 3, 0, 30));
 
-        String name = createConnector(source, target, 1, Collections.emptyMap());
+        // Without target.bootstrap.servers the task would stall silently (RUNNING, copying nothing)
+        String name = createConnector(source, target, 1,
+                Collections.singletonMap("target.bootstrap.servers", "target:19092"));
 
-        JsonNode failedTask = waitForFailedTask(name, Duration.ofSeconds(120));
+        JsonNode failedTask = waitForFailedTask(name, Duration.ofSeconds(60));
         assertNotNull(failedTask, "task never reached FAILED; status: " + connect.status(name) + "\n" + connectLogs());
         String trace = failedTask.path("trace").asText();
-        assertTrue(trace.contains("partition"), "error should explain the partition mismatch:\n" + trace);
+        assertTrue(trace.contains("Target topic '" + target + "' has 1 partition(s)"),
+                "error should explain the partition mismatch:\n" + trace);
+        assertTrue(trace.contains("at least 3"), trace);
+        assertEquals(0, consumeAvailable(TARGET, target).size(), "nothing should be written to the target topic");
     }
 
     // ===================================================================== connector helpers
@@ -426,6 +428,28 @@ class ReplicatorIT {
             }
             long settleUntil = System.currentTimeMillis() + SETTLE_TIME.toMillis();
             while (System.currentTimeMillis() < settleUntil) {
+                consumer.poll(Duration.ofMillis(500)).forEach(received::add);
+            }
+        }
+        return received;
+    }
+
+    /** Everything currently in the topic, reading for a few seconds. */
+    private static List<ConsumerRecord<byte[], byte[]>> consumeAvailable(KafkaContainer cluster, String topic) {
+        Properties props = new Properties();
+        props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, cluster.getBootstrapServers());
+        props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
+        props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
+        List<ConsumerRecord<byte[], byte[]>> received = new ArrayList<>();
+        try (KafkaConsumer<byte[], byte[]> consumer = new KafkaConsumer<>(props)) {
+            List<TopicPartition> partitions = new ArrayList<>();
+            for (PartitionInfo info : consumer.partitionsFor(topic, Duration.ofSeconds(30))) {
+                partitions.add(new TopicPartition(topic, info.partition()));
+            }
+            consumer.assign(partitions);
+            consumer.seekToBeginning(partitions);
+            long until = System.currentTimeMillis() + SETTLE_TIME.toMillis();
+            while (System.currentTimeMillis() < until) {
                 consumer.poll(Duration.ofMillis(500)).forEach(received::add);
             }
         }

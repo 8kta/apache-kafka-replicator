@@ -13,6 +13,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 
 public class CustomSourceConnectorConfig extends AbstractConfig {
 
@@ -77,6 +78,16 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
     public static final String PRESERVE_TIMESTAMPS_CONFIG = "preserve.timestamps";
     private static final String PRESERVE_TIMESTAMPS_DOC = "Preserve original message timestamps";
     private static final boolean PRESERVE_TIMESTAMPS_DEFAULT = true;
+
+    public static final String TARGET_BOOTSTRAP_SERVERS_CONFIG = "target.bootstrap.servers";
+    private static final String TARGET_BOOTSTRAP_SERVERS_DOC = "Bootstrap servers of the target cluster. Optional. "
+            + "When set and preserve.partitions=true, each task checks that the target topic has enough partitions "
+            + "and fails with a clear error otherwise (without it, a too-small target topic makes the task stall silently). "
+            + "Client settings for this check (security, SASL, SSL) are taken from properties prefixed with '"
+            + "target.admin.', e.g. target.admin.security.protocol.";
+
+    /** Prefix for client properties passed to the Admin client used to inspect the target cluster. */
+    public static final String TARGET_ADMIN_PREFIX = "target.admin.";
 
     /** SASL mechanisms for which a JAAS config can be built from source.sasl.username/password. */
     private static final List<String> USERNAME_PASSWORD_MECHANISMS =
@@ -245,7 +256,12 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                         Type.BOOLEAN,
                         PRESERVE_TIMESTAMPS_DEFAULT,
                         Importance.LOW,
-                        PRESERVE_TIMESTAMPS_DOC);
+                        PRESERVE_TIMESTAMPS_DOC)
+                .define(TARGET_BOOTSTRAP_SERVERS_CONFIG,
+                        Type.STRING,
+                        null,
+                        Importance.MEDIUM,
+                        TARGET_BOOTSTRAP_SERVERS_DOC);
     }
 
     public String getSourceBootstrapServers() {
@@ -348,5 +364,25 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
 
     public boolean getPreserveTimestamps() {
         return getBoolean(PRESERVE_TIMESTAMPS_CONFIG);
+    }
+
+    public String getTargetBootstrapServers() {
+        String servers = getString(TARGET_BOOTSTRAP_SERVERS_CONFIG);
+        return servers == null || servers.trim().isEmpty() ? null : servers.trim();
+    }
+
+    /**
+     * Admin client properties for the target cluster, or null when target.bootstrap.servers is not set.
+     * Every {@code target.admin.*} property is passed through with the prefix removed.
+     */
+    public Properties getTargetAdminProperties() {
+        String servers = getTargetBootstrapServers();
+        if (servers == null) {
+            return null;
+        }
+        Properties props = new Properties();
+        props.putAll(originalsWithPrefix(TARGET_ADMIN_PREFIX));
+        props.put("bootstrap.servers", servers);
+        return props;
     }
 }

@@ -360,4 +360,38 @@ class CustomSourceConnectorConfigTest {
         props.put("source.sasl.password", "secret");
         assertThrows(ConfigException.class, () -> new CustomSourceConnectorConfig(props));
     }
+
+    // ------------------------------------------------------------------ target cluster
+
+    @Test
+    @DisplayName("Without target.bootstrap.servers there are no target admin properties")
+    void noTargetAdminPropertiesByDefault() {
+        CustomSourceConnectorConfig config = new CustomSourceConnectorConfig(minimal());
+        assertNull(config.getTargetBootstrapServers());
+        assertNull(config.getTargetAdminProperties());
+    }
+
+    @Test
+    @DisplayName("A blank target.bootstrap.servers counts as not set")
+    void blankTargetBootstrapServersIsIgnored() {
+        Map<String, String> props = minimal();
+        props.put("target.bootstrap.servers", "  ");
+        assertNull(new CustomSourceConnectorConfig(props).getTargetAdminProperties());
+    }
+
+    @Test
+    @DisplayName("target.admin.* settings are passed to the target admin client without the prefix")
+    void targetAdminPropertiesUsePrefix() {
+        Map<String, String> props = minimal();
+        props.put("target.bootstrap.servers", "target:9092");
+        props.put("target.admin.security.protocol", "SSL");
+        props.put("target.admin.ssl.truststore.location", "/ts.jks");
+        props.put("source.security.protocol", "SASL_SSL");
+
+        java.util.Properties admin = new CustomSourceConnectorConfig(props).getTargetAdminProperties();
+        assertEquals("target:9092", admin.get("bootstrap.servers"));
+        assertEquals("SSL", admin.get("security.protocol"));
+        assertEquals("/ts.jks", admin.get("ssl.truststore.location"));
+        assertEquals(3, admin.size(), "source settings must not leak into the target client: " + admin.keySet());
+    }
 }

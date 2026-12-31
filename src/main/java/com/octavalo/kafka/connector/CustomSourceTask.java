@@ -1,5 +1,7 @@
 package com.octavalo.kafka.connector;
 
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -9,6 +11,7 @@ import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.errors.InterruptException;
+import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.connect.data.Schema;
@@ -29,6 +32,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 public class CustomSourceTask extends SourceTask {
 
@@ -43,6 +49,7 @@ public class CustomSourceTask extends SourceTask {
     private static final String LEGACY_PARTITION_PREFIX = "partition_";
 
     private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(30);
+    private static final long TARGET_DESCRIBE_TIMEOUT_MS = 30_000;
 
     /** Guards every use of the consumer except wakeup(), which is thread-safe. */
     private final Object consumerLock = new Object();
@@ -55,6 +62,18 @@ public class CustomSourceTask extends SourceTask {
     private String taskId;
     private boolean preservePartitions;
     private boolean preserveTimestamps;
+
+    /** Only set when preserve.partitions=true and target.bootstrap.servers is configured. */
+    private Function<Properties, Admin> targetAdminFactory = Admin::create;
+    private Admin targetAdmin;
+    private Integer targetPartitionCount;
+    /** Set by the rebalance listener (which runs inside consumer.poll) and thrown from poll(). */
+    private volatile ConnectException assignmentFailure;
+
+    /** For tests: replaces how the target-cluster Admin client is created. */
+    void setTargetAdminFactory(Function<Properties, Admin> factory) {
+        this.targetAdminFactory = factory;
+    }
 
     @Override
     public String version() {
@@ -80,7 +99,17 @@ public class CustomSourceTask extends SourceTask {
             preservePartitions = config.getPreservePartitions();
             preserveTimestamps = config.getPreserveTimestamps();
             stopping = false;
+            assignmentFailure = null;
+            targetPartitionCount = null;
             log.info("Task ID: {}", taskId);
+
+            Properties targetAdminProps = config.getTargetAdminProperties();
+            if (preservePartitions && targetAdminProps != null) {
+                log.info("Target topic partitions will be checked against {}", config.getTargetBootstrapServers());
+                targetAdmin = targetAdminFactory.apply(targetAdminProps);
+            } else if (preservePartitions) {
+                log.info("target.bootstrap.servers is not set: the target topic's partition count is not checked");
+            }
 
             log.info("Creating Kafka consumer for source cluster: {}", config.getSourceBootstrapServers());
             synchronized (consumerLock) {
@@ -145,6 +174,7 @@ public class CustomSourceTask extends SourceTask {
             if (consumer == null) {
                 throw new ConnectException("Consumer is not initialized; the task was not started");
             }
+            throwIfAssignmentFailed();
 
             ConsumerRecords<byte[], byte[]> records;
             try {
@@ -163,6 +193,9 @@ public class CustomSourceTask extends SourceTask {
                 throw new ConnectException("Failed to poll source cluster: " + e.getMessage(), e);
             }
 
+            // The rebalance listener runs inside consumer.poll(); never emit records after it rejected an assignment
+            throwIfAssignmentFailed();
+
             if (records.isEmpty()) {
                 log.trace("No records available in this poll cycle");
                 return null;
@@ -174,6 +207,65 @@ public class CustomSourceTask extends SourceTask {
                 sourceRecords.add(toSourceRecord(record));
             }
             return sourceRecords;
+        }
+    }
+
+    private void throwIfAssignmentFailed() {
+        ConnectException failure = assignmentFailure;
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    /**
+     * With preserve.partitions=true every source partition is written to the same target partition, so the
+     * target topic must have more partitions than the highest assigned source partition. Without this check the
+     * worker producer blocks forever on the first record for a missing partition and the task stalls silently.
+     */
+    private void validateTargetPartitions(Collection<TopicPartition> partitions) {
+        if (targetAdmin == null || partitions.isEmpty()) {
+            return;
+        }
+        int highest = -1;
+        for (TopicPartition tp : partitions) {
+            highest = Math.max(highest, tp.partition());
+        }
+        if (targetPartitionCount == null || highest >= targetPartitionCount) {
+            // Refresh before failing: the target topic may have been expanded since the last check
+            targetPartitionCount = describeTargetPartitionCount();
+        }
+        if (highest >= targetPartitionCount) {
+            throw new ConnectException(String.format(
+                    "Target topic '%s' has %d partition(s), but source partition %d of '%s' must be written to the "
+                            + "same partition number because preserve.partitions=true. Increase the target topic to at "
+                            + "least as many partitions as the source topic (at least %d), or set preserve.partitions=false.",
+                    targetTopic, targetPartitionCount, highest, sourceTopic, highest + 1));
+        }
+        log.debug("Target topic '{}' has {} partitions, enough for assigned partitions {}",
+                targetTopic, targetPartitionCount, partitions);
+    }
+
+    private int describeTargetPartitionCount() {
+        try {
+            TopicDescription description = targetAdmin.describeTopics(Collections.singleton(targetTopic))
+                    .allTopicNames().get(TARGET_DESCRIBE_TIMEOUT_MS, TimeUnit.MILLISECONDS).get(targetTopic);
+            return description.partitions().size();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof UnknownTopicOrPartitionException) {
+                throw new ConnectException(String.format(
+                        "Target topic '%s' does not exist on the target cluster. Create it with at least as many "
+                                + "partitions as source topic '%s' (preserve.partitions=true).", targetTopic, sourceTopic), cause);
+            }
+            throw new ConnectException(String.format("Could not check the partitions of target topic '%s' on %s: %s",
+                    targetTopic, config.getTargetBootstrapServers(), cause.getMessage()), cause);
+        } catch (java.util.concurrent.TimeoutException e) {
+            throw new ConnectException(String.format(
+                    "Timed out after %d ms checking the partitions of target topic '%s' on %s",
+                    TARGET_DESCRIBE_TIMEOUT_MS, targetTopic, config.getTargetBootstrapServers()), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ConnectException("Interrupted while checking the target topic", e);
         }
     }
 
@@ -265,6 +357,14 @@ public class CustomSourceTask extends SourceTask {
             if (partitions.isEmpty()) {
                 return;
             }
+            try {
+                validateTargetPartitions(partitions);
+            } catch (ConnectException e) {
+                log.error("Rejecting partition assignment: {}", e.getMessage());
+                assignmentFailure = e;
+                consumer.pause(partitions);
+                return;
+            }
             Map<Integer, Long> stored = loadStoredOffsets(partitions);
             for (TopicPartition tp : partitions) {
                 Long offset = stored.get(tp.partition());
@@ -293,6 +393,15 @@ public class CustomSourceTask extends SourceTask {
 
     private void closeConsumer() {
         synchronized (consumerLock) {
+            if (targetAdmin != null) {
+                try {
+                    targetAdmin.close(CLOSE_TIMEOUT);
+                } catch (Exception e) {
+                    log.warn("Error closing target admin client: {}", e.getMessage());
+                } finally {
+                    targetAdmin = null;
+                }
+            }
             if (consumer == null) {
                 return;
             }

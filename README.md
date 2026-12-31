@@ -112,7 +112,9 @@ header.converter=org.apache.kafka.connect.converters.ByteArrayConverter
 - `source.group.id`: Consumer group ID for source cluster (default: `kafka-replicator-connector`). All tasks of the connector join this one group, so the source partitions are split between them.
 - `poll.timeout.ms`: Timeout for polling source cluster (default: `1000`)
 - `max.poll.records`: Maximum records per poll (default: `500`)
-- `preserve.partitions`: Preserve source partition assignment (default: `true`). **The target topic must have at least as many partitions as the source topic.** Otherwise the task stalls on the first record for a missing partition: it stays `RUNNING`, stops copying and logs no error, because the Connect worker's producer waits indefinitely for that partition to appear. Set to `false` to let the target producer choose partitions.
+- `preserve.partitions`: Preserve source partition assignment (default: `true`). **The target topic must have at least as many partitions as the source topic.** Set `target.bootstrap.servers` so the connector can check this; without it, a too-small target topic makes the task stall on the first record for a missing partition (it stays `RUNNING`, stops copying and logs no error, because the Connect worker's producer waits indefinitely for that partition).
+- `target.bootstrap.servers`: Bootstrap servers of the target cluster (optional, recommended with `preserve.partitions=true`). Each task checks the target topic's partition count whenever it is assigned partitions and fails with a clear error if the topic is missing or too small. The check refreshes the count before failing, so expanding the target topic and restarting the task is enough.
+- `target.admin.*`: Client settings for that check, passed through with the prefix removed, e.g. `target.admin.security.protocol=SASL_SSL`, `target.admin.sasl.mechanism=PLAIN`, `target.admin.sasl.jaas.config=...`, `target.admin.ssl.truststore.location=...`. Only needed when the target cluster requires security. Set to `false` to let the target producer choose partitions.
 - `preserve.timestamps`: Preserve original message timestamps (default: `true`)
 
 **Security Configuration:**
@@ -391,7 +393,7 @@ The end-to-end tests (`src/test/java/.../it/ReplicatorIT.java`) start two Kafka 
 2. With `preserve.partitions` / `preserve.timestamps` off, the target producer picks the partition and timestamp
 3. With `tasks.max=3` on a 6-partition topic, every record arrives exactly once
 4. After restarting the connector mid-stream, nothing is lost or duplicated
-5. *(disabled, BUG-7)* A smaller target topic with `preserve.partitions=true` should fail the task; today it stalls
+5. A smaller target topic with `preserve.partitions=true` and `target.bootstrap.servers` set fails the task with a clear error and writes nothing
 
 Run a single scenario:
 ```bash
@@ -432,7 +434,10 @@ Run `mvn clean install` to download all dependencies.
 The source credentials or ACLs are wrong. Fix them and restart the task; these errors are not retried.
 
 ### Task is RUNNING but nothing is copied, and there are no errors
-Check whether `preserve.partitions=true` and the target topic has fewer partitions than the source topic. The task is blocked waiting for a target partition that does not exist. Add partitions to the target topic (the task continues on its own) or set `preserve.partitions=false`.
+Check whether `preserve.partitions=true` and the target topic has fewer partitions than the source topic. The task is blocked waiting for a target partition that does not exist. Add partitions to the target topic (the task continues on its own) or set `preserve.partitions=false`. Set `target.bootstrap.servers` to turn this silent stall into a clear task failure.
+
+### Task fails with "Target topic '...' has N partition(s)" or "does not exist"
+The partition check (`target.bootstrap.servers`) found that the target topic is missing or smaller than the source topic. Create or expand the target topic, then restart the task.
 
 ### Replicated messages are wrapped in JSON or base64
 The connector is using the worker's default converters. Set `key.converter`, `value.converter` and `header.converter` to `org.apache.kafka.connect.converters.ByteArrayConverter` in the connector config.
