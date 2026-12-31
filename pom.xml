@@ -19,6 +19,11 @@
         <kafka.version>3.6.0</kafka.version>
         <slf4j.version>2.0.9</slf4j.version>
         <junit.version>5.10.0</junit.version>
+        <testcontainers.version>1.21.4</testcontainers.version>
+        <!-- apache/kafka images start at 3.7.0; used for both clusters and the Connect worker in the ITs -->
+        <it.kafka.image>apache/kafka:3.7.0</it.kafka.image>
+        <!-- Jar loaded into the Connect worker by the ITs; override with -Dit.connector.jar=... to test another build -->
+        <it.connector.jar>${project.build.directory}/${project.build.finalName}-jar-with-dependencies.jar</it.connector.jar>
     </properties>
 
     <dependencies>
@@ -89,6 +94,21 @@
             <version>5.5.0</version>
             <scope>test</scope>
         </dependency>
+
+        <!-- End-to-end tests (mvn verify) -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>kafka</artifactId>
+            <version>${testcontainers.version}</version>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <version>${testcontainers.version}</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
@@ -127,6 +147,27 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.1.2</version>
+            </plugin>
+
+            <!-- Runs *IT.java against the packaged jar in a real Connect worker (requires Docker) -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <version>3.5.3</version>
+                <configuration>
+                    <systemPropertyVariables>
+                        <connector.jar>${it.connector.jar}</connector.jar>
+                        <kafka.image>${it.kafka.image}</kafka.image>
+                    </systemPropertyVariables>
+                </configuration>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>

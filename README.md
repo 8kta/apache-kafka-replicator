@@ -100,12 +100,19 @@ preserve.timestamps=true
 - `source.bootstrap.servers`: Bootstrap servers for the source Kafka cluster
 - `source.topic`: Source topic to replicate from
 
+**Converters (required for an exact copy):** the connector hands Kafka Connect raw bytes. Set these in the connector config, otherwise the worker's default converters (usually `JsonConverter`) wrap every key, value and header:
+```properties
+key.converter=org.apache.kafka.connect.converters.ByteArrayConverter
+value.converter=org.apache.kafka.connect.converters.ByteArrayConverter
+header.converter=org.apache.kafka.connect.converters.ByteArrayConverter
+```
+
 **Optional:**
 - `target.topic`: Target topic name (defaults to source topic name if not specified)
 - `source.group.id`: Consumer group ID for source cluster (default: `kafka-replicator-connector`). All tasks of the connector join this one group, so the source partitions are split between them.
 - `poll.timeout.ms`: Timeout for polling source cluster (default: `1000`)
 - `max.poll.records`: Maximum records per poll (default: `500`)
-- `preserve.partitions`: Preserve source partition assignment (default: `true`). **The target topic must have at least as many partitions as the source topic**, otherwise records for the missing partitions fail to send. Set to `false` to let the target producer choose partitions.
+- `preserve.partitions`: Preserve source partition assignment (default: `true`). **The target topic must have at least as many partitions as the source topic.** Otherwise the task stalls on the first record for a missing partition: it stays `RUNNING`, stops copying and logs no error, because the Connect worker's producer waits indefinitely for that partition to appear. Set to `false` to let the target producer choose partitions.
 - `preserve.timestamps`: Preserve original message timestamps (default: `true`)
 
 **Security Configuration:**
@@ -159,7 +166,7 @@ curl -X POST http://localhost:8083/connectors \
   -d '{
     "name": "kafka-replicator-connector",
     "config": {
-      "connector.class": "com._8kta.kafka.connector.CustomSourceConnector",
+      "connector.class": "com.octavalo.kafka.connector.CustomSourceConnector",
       "tasks.max": "1",
       "source.bootstrap.servers": "source-kafka:9092",
       "source.topic": "my-source-topic",
@@ -168,7 +175,10 @@ curl -X POST http://localhost:8083/connectors \
       "poll.timeout.ms": "1000",
       "max.poll.records": "500",
       "preserve.partitions": "true",
-      "preserve.timestamps": "true"
+      "preserve.timestamps": "true",
+      "key.converter": "org.apache.kafka.connect.converters.ByteArrayConverter",
+      "value.converter": "org.apache.kafka.connect.converters.ByteArrayConverter",
+      "header.converter": "org.apache.kafka.connect.converters.ByteArrayConverter"
     }
   }'
 ```
@@ -365,9 +375,27 @@ To adapt this connector for specific requirements:
 
 ## Testing
 
-Run unit tests:
+Run unit tests (fast, no Docker needed):
 ```bash
 mvn test
+```
+
+Run unit tests plus the end-to-end tests (needs Docker, takes a few minutes):
+```bash
+mvn verify
+```
+
+The end-to-end tests (`src/test/java/.../it/ReplicatorIT.java`) start two Kafka clusters and a Kafka Connect worker in Docker with Testcontainers, load the packaged connector jar into the worker, and drive it through the REST API. They check:
+
+1. Keys, values, headers, timestamps, null keys and tombstones are copied unchanged, in the same partition and order
+2. With `preserve.partitions` / `preserve.timestamps` off, the target producer picks the partition and timestamp
+3. With `tasks.max=3` on a 6-partition topic, every record arrives exactly once
+4. After restarting the connector mid-stream, nothing is lost or duplicated
+5. *(disabled, BUG-7)* A smaller target topic with `preserve.partitions=true` should fail the task; today it stalls
+
+Run a single scenario:
+```bash
+mvn verify -Dtest=NONE -Dsurefire.failIfNoSpecifiedTests=false -Dit.test='ReplicatorIT#resumesAfterRestart'
 ```
 
 ## Logging
@@ -403,8 +431,11 @@ Run `mvn clean install` to download all dependencies.
 ### Task fails with `TopicAuthorizationException` or `SaslAuthenticationException`
 The source credentials or ACLs are wrong. Fix them and restart the task; these errors are not retried.
 
-### Sends fail with an unknown or invalid partition
-`preserve.partitions=true` and the target topic has fewer partitions than the source topic. Add partitions to the target topic or set `preserve.partitions=false`.
+### Task is RUNNING but nothing is copied, and there are no errors
+Check whether `preserve.partitions=true` and the target topic has fewer partitions than the source topic. The task is blocked waiting for a target partition that does not exist. Add partitions to the target topic (the task continues on its own) or set `preserve.partitions=false`.
+
+### Replicated messages are wrapped in JSON or base64
+The connector is using the worker's default converters. Set `key.converter`, `value.converter` and `header.converter` to `org.apache.kafka.connect.converters.ByteArrayConverter` in the connector config.
 
 ## License
 
