@@ -22,7 +22,10 @@ final class TopicSelector {
             Pattern.compile("_connect.*"),
             Pattern.compile("connect-(configs|offsets|status)"),
             Pattern.compile("_schemas"),
-            Pattern.compile("_confluent.*"));
+            Pattern.compile("_confluent.*"),
+            // the replicator's offset syncs, and the Connect topics of the Docker image's defaults
+            Pattern.compile("_replicator-.*"),
+            Pattern.compile("_kafka-replicator-.*"));
 
     private final Set<String> literal;
     private final Pattern regex;

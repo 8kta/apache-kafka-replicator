@@ -47,6 +47,9 @@ apache-kafka-replicator/
 - **Offset management**: Automatic offset tracking and resumption
 - **Security support**: SASL/SSL authentication for source cluster
 - **Configurable performance**: Tunable batch sizes and poll intervals
+- **Consumer failover**: Consumer group offsets are translated to the target cluster, so applications can switch clusters and continue where they were
+- **Two-way replication**: Provenance headers stop records from looping between clusters that replicate to each other
+- **Start position**: Resume from Connect's offsets or from a source consumer group; progress is committed to the source group so lag shows in standard tools
 - **Monitoring**: Replication latency, throughput and lag per task and per source partition, over JMX and Prometheus
 - **Docker image**: A Connect worker with the plugin and a Prometheus endpoint, configured through environment variables
 
@@ -143,6 +146,16 @@ Set `converter.check=false` to allow other converters anyway.
 - `partition.assignment`: `group` (default) or `static`. With `group`, tasks share the source consumer group and Kafka balances partitions between them; partitions of a failed task move to the healthy ones. With `static`, the connector gives each task a fixed set of partitions (round-robin) and reconfigures the tasks when partitions or topics change. Defaults to `static` when `exactly.once.support=required`.
 - **Exactly-once** (Connect 3.3+): set `exactly.once.source.support=enabled` on every worker, and `exactly.once.support=required` on the connector (which selects static assignment). Records and their offsets are then committed in one transaction, so restarts and worker crashes cause no duplicates. Consumers of the target topics must use `isolation.level=read_committed` to skip records of aborted transactions. `exactly.once.support=required` together with `partition.assignment=group` is rejected: when partitions move between tasks of a consumer group, a task's open transaction can still hold records of a partition another task has already resumed.
 - Without exactly-once, delivery is at-least-once: after a crash, records sent since the last offset commit (`offset.flush.interval.ms` on the worker, default 60 s) are copied again.
+
+**Failover and two-way replication:**
+- `offset.start`: `connect` (default) resumes each partition from the offset Kafka Connect stored, else from the offset committed in `source.group.id`, else from `auto.offset.reset` (earliest; change it with `source.consumer.auto.offset.reset`). `consumer` puts the group's committed offset first, to take over from another tool that used that group.
+- `source.offset.commit` (default `true`): every few seconds, the offsets of records the target acknowledged are committed to `source.group.id`, so `kafka-consumer-groups.sh --describe --group <source.group.id>` shows the replicator's lag.
+- `provenance.header.enable` (default `false`, needs `target.bootstrap.servers`): each copied record gets a `__replicator.origin` header (`<origin cluster ID>,<topic>,<partition>,<offset>`), and records whose origin is the target cluster are skipped. Turn it on for both directions when two clusters replicate the same topics to each other. A record that already has the header, because it came from a third cluster, keeps it. The skipped records count as done only once a later record of the same partition is copied, so after a restart a task may read them again (and skip them again).
+- `offset.translation.enable` (default `false`, needs `target.bootstrap.servers` and `preserve.partitions=true`): consumers can fail over to the target cluster.
+  - Each task records which target offset its source offsets were copied to, in the topic `_replicator-offset-syncs.<connector name>` on the target (`offset.translation.syncs.topic`; one partition, 1-day retention). It records the first record of each partition and then at most one per `offset.translation.sync.interval.ms` (default 5000).
+  - Every `offset.translation.interval.ms` (default 60000), the connector reads the committed offsets of the source consumer groups selected by `offset.translation.groups` / `offset.translation.groups.exclude` (regex lists; the replicator's own group, `connect-*` and `console-consumer-*` are excluded), translates them, and commits them to the same group on the target cluster for the renamed topics.
+  - It writes only to groups with no active members on the target, and never moves a group backwards. A translation never skips records: after failing over, a consumer reads again at most about one sync interval of records per partition. A committed offset older than every sync still kept (more than a day behind) is not translated.
+  - Failover procedure: stop the consumers on the source, wait one translation interval, start them against the target cluster with the same `group.id`. Use `auto.offset.reset=none` the first time to be sure they start from translated offsets.
 
 **Same cluster:** source and target may be the same Kafka cluster (detected by cluster ID, confirmed by shared topic IDs, so clusters with a copied cluster ID are still told apart). `topic.rename.format` must then change the topic name, otherwise the connector refuses to start, and topics the connector produces (anything matching the rename format) are never selected again, so copies are not copied.
 
@@ -511,6 +524,12 @@ The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Ka
 15. Static assignment: fixed partitions per task, every record exactly once, and partitions added to the source are picked up
 16. Exactly-once: a Connect worker is killed with `kill -9` while records are flowing; after a new worker takes over, a `read_committed` consumer sees every record exactly once (the same crash without exactly-once re-copies the records sent since the last offset commit)
 
+`FailoverIT` checks Phase 4:
+
+18. Offset translation: a consumer group reads part of a topic on the source, commits, and continues on the target from the translated offsets without losing or re-reading any record. 18b: a group that is active on the target is left alone until its members leave
+19. Two-way replication of the same topic between two clusters with provenance headers: every record ends up exactly once on each side (without the headers the records loop and are duplicated)
+20. `offset.start=consumer` resumes from the source group's offset instead of Connect's, and the replicator's progress is committed to the source group
+
 `UpgradeIT` upgrades a running deployment from the original version (`src/test/resources/upgrade/kafka-connector-1.0.0-9a250b8.jar`, built from commit `9a250b8` on `main`): a Connect worker with the old jar replicates, is stopped, and a worker with the new jar joins the same Connect cluster and takes over:
 
 7. A single-partition topic resumes exactly (nothing lost or copied twice). A multi-partition topic loses nothing; the partition whose offset the old version kept resumes exactly, while the others start over (see *Upgrading from the original version*)
@@ -543,6 +562,11 @@ Available log levels:
 
 ### Docker image exits with "CONNECT_BOOTSTRAP_SERVERS must be set"
 Pass the Kafka cluster where Connect keeps its state, e.g. `-e CONNECT_BOOTSTRAP_SERVERS=target-kafka:9092`.
+
+### Consumer group offsets are not translated
+- The group must have committed offsets on the source for replicated topics, and no active members on the target.
+- The connector log says why a group was skipped: run it with `DEBUG` for `com.octavalo.kafka.connector.OffsetTranslator`.
+- Translations wait for the first offset sync of each partition, so a topic that receives no new records after the connector started can't be translated yet.
 
 ### `replication-latency-ms-avg` is NaN
 Nothing was copied in about the last minute. Check `records-lag`: if it is 0 the source is idle.

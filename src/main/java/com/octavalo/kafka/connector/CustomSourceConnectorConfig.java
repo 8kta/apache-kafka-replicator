@@ -157,6 +157,52 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
     /** Connect's own connector property for exactly-once source support (KIP-618). */
     public static final String EXACTLY_ONCE_SUPPORT_CONFIG = "exactly.once.support";
 
+    // ------------------------------------------------------------------ failover (Phase 4)
+
+    public static final String OFFSET_START_CONFIG = "offset.start";
+    public static final String OFFSET_START_CONNECT = "connect";
+    public static final String OFFSET_START_CONSUMER = "consumer";
+    private static final String OFFSET_START_DOC = "Where a source partition starts. 'connect' (default): the offset "
+            + "Kafka Connect stored for this connector, else the offset committed in source.group.id, else the "
+            + "consumer's auto.offset.reset (earliest unless source.consumer.auto.offset.reset is set). 'consumer': the "
+            + "offset committed in source.group.id first, then Connect's; use it to take over from another tool "
+            + "that used that consumer group";
+
+    public static final String SOURCE_OFFSET_COMMIT_CONFIG = "source.offset.commit";
+    private static final String SOURCE_OFFSET_COMMIT_DOC = "Commit replication progress (offsets of records the "
+            + "target acknowledged) to source.group.id on the source cluster every few seconds, so standard tools "
+            + "such as kafka-consumer-groups.sh show the replicator's lag. Connect's own offsets stay authoritative "
+            + "unless offset.start=consumer";
+
+    public static final String PROVENANCE_HEADER_ENABLE_CONFIG = "provenance.header.enable";
+    /** Header added to every copied record: "&lt;origin cluster id&gt;,&lt;topic&gt;,&lt;partition&gt;,&lt;offset&gt;". */
+    public static final String PROVENANCE_HEADER = "__replicator.origin";
+    private static final String PROVENANCE_HEADER_ENABLE_DOC = "Add a '" + PROVENANCE_HEADER + "' header with the "
+            + "origin cluster ID, topic, partition and offset to every copied record (a record that already has one "
+            + "keeps it), and skip records whose origin is the target cluster. This prevents loops when two "
+            + "clusters replicate the same topics to each other. Requires target.bootstrap.servers";
+
+    public static final String OFFSET_TRANSLATION_ENABLE_CONFIG = "offset.translation.enable";
+    private static final String OFFSET_TRANSLATION_ENABLE_DOC = "Translate the committed offsets of source consumer "
+            + "groups to the target topics, so consumers can fail over to the target cluster and continue where they "
+            + "were. Offsets are written to the target only for groups with no active members there, and never "
+            + "moved backwards. Requires target.bootstrap.servers and preserve.partitions=true";
+    public static final String OFFSET_TRANSLATION_GROUPS_CONFIG = "offset.translation.groups";
+    private static final String OFFSET_TRANSLATION_GROUPS_DOC = "Regular expressions of the consumer groups to "
+            + "translate. Default: all groups";
+    public static final String OFFSET_TRANSLATION_GROUPS_EXCLUDE_CONFIG = "offset.translation.groups.exclude";
+    private static final String OFFSET_TRANSLATION_GROUPS_EXCLUDE_DOC = "Regular expressions of consumer groups "
+            + "not to translate. The replicator's own source.group.id is always excluded";
+    public static final String OFFSET_TRANSLATION_INTERVAL_MS_CONFIG = "offset.translation.interval.ms";
+    private static final String OFFSET_TRANSLATION_INTERVAL_MS_DOC = "How often consumer group offsets are translated";
+    public static final String OFFSET_TRANSLATION_SYNC_INTERVAL_MS_CONFIG = "offset.translation.sync.interval.ms";
+    private static final String OFFSET_TRANSLATION_SYNC_INTERVAL_MS_DOC = "How often, at most, each task records "
+            + "which target offset a source offset was copied to, per partition. After a failover, consumers re-read "
+            + "at most about this much data per partition; smaller values write more syncs";
+    public static final String OFFSET_TRANSLATION_SYNCS_TOPIC_CONFIG = "offset.translation.syncs.topic";
+    private static final String OFFSET_TRANSLATION_SYNCS_TOPIC_DOC = "Topic on the target cluster where the "
+            + "offset mappings are kept. Default: _replicator-offset-syncs.<connector name>";
+
     /** Prefix for extra source consumer settings, passed through with the prefix removed. */
     public static final String SOURCE_CONSUMER_PREFIX = "source.consumer.";
 
@@ -199,6 +245,7 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
         }
         
         validateSaslCredentials();
+        validateFailover();
 
         log.debug("Configuration validation: bootstrap.servers={}, topics={}, topics.regex={}",
                 bootstrapServers, getTopics(), getString(TOPICS_REGEX_CONFIG));
@@ -258,6 +305,25 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                     throw new ConfigException(key, true, key + "=true requires " + TARGET_BOOTSTRAP_SERVERS_CONFIG);
                 }
             }
+        }
+    }
+
+    private void validateFailover() {
+        if (getProvenanceHeaderEnabled() && getTargetBootstrapServers() == null) {
+            throw new ConfigException(PROVENANCE_HEADER_ENABLE_CONFIG, true,
+                    "requires " + TARGET_BOOTSTRAP_SERVERS_CONFIG + " (records from the target cluster are recognised by its cluster ID)");
+        }
+        if (getOffsetTranslationEnabled()) {
+            if (getTargetBootstrapServers() == null) {
+                throw new ConfigException(OFFSET_TRANSLATION_ENABLE_CONFIG, true, "requires " + TARGET_BOOTSTRAP_SERVERS_CONFIG);
+            }
+            if (!getPreservePartitions()) {
+                throw new ConfigException(OFFSET_TRANSLATION_ENABLE_CONFIG, true, "requires " + PRESERVE_PARTITIONS_CONFIG
+                        + "=true: a consumer group's offsets can only be translated when each source partition is "
+                        + "copied to the same target partition");
+            }
+            getOffsetTranslationGroups();
+            getOffsetTranslationGroupsExclude();
         }
     }
 
@@ -421,7 +487,21 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                         Type.STRING,
                         null,
                         Importance.MEDIUM,
-                        TARGET_BOOTSTRAP_SERVERS_DOC);
+                        TARGET_BOOTSTRAP_SERVERS_DOC)
+                .define(OFFSET_START_CONFIG, Type.STRING, OFFSET_START_CONNECT,
+                        ConfigDef.ValidString.in(OFFSET_START_CONNECT, OFFSET_START_CONSUMER), Importance.MEDIUM, OFFSET_START_DOC)
+                .define(SOURCE_OFFSET_COMMIT_CONFIG, Type.BOOLEAN, true, Importance.LOW, SOURCE_OFFSET_COMMIT_DOC)
+                .define(PROVENANCE_HEADER_ENABLE_CONFIG, Type.BOOLEAN, false, Importance.MEDIUM, PROVENANCE_HEADER_ENABLE_DOC)
+                .define(OFFSET_TRANSLATION_ENABLE_CONFIG, Type.BOOLEAN, false, Importance.MEDIUM, OFFSET_TRANSLATION_ENABLE_DOC)
+                .define(OFFSET_TRANSLATION_GROUPS_CONFIG, Type.LIST, ".*", Importance.MEDIUM, OFFSET_TRANSLATION_GROUPS_DOC)
+                .define(OFFSET_TRANSLATION_GROUPS_EXCLUDE_CONFIG, Type.LIST, "console-consumer-.*,connect-.*,__.*",
+                        Importance.LOW, OFFSET_TRANSLATION_GROUPS_EXCLUDE_DOC)
+                .define(OFFSET_TRANSLATION_INTERVAL_MS_CONFIG, Type.LONG, 60_000L, ConfigDef.Range.atLeast(1000),
+                        Importance.LOW, OFFSET_TRANSLATION_INTERVAL_MS_DOC)
+                .define(OFFSET_TRANSLATION_SYNC_INTERVAL_MS_CONFIG, Type.LONG, 5_000L, ConfigDef.Range.atLeast(0),
+                        Importance.LOW, OFFSET_TRANSLATION_SYNC_INTERVAL_MS_DOC)
+                .define(OFFSET_TRANSLATION_SYNCS_TOPIC_CONFIG, Type.STRING, null, Importance.LOW,
+                        OFFSET_TRANSLATION_SYNCS_TOPIC_DOC);
     }
 
     public String getSourceBootstrapServers() {
@@ -657,6 +737,61 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
         if (value != null) {
             props.put(key, value);
         }
+    }
+
+    // ------------------------------------------------------------------ failover
+
+    public boolean isOffsetStartConsumer() {
+        return OFFSET_START_CONSUMER.equals(getString(OFFSET_START_CONFIG));
+    }
+
+    public boolean getSourceOffsetCommit() {
+        return getBoolean(SOURCE_OFFSET_COMMIT_CONFIG);
+    }
+
+    public boolean getProvenanceHeaderEnabled() {
+        return getBoolean(PROVENANCE_HEADER_ENABLE_CONFIG);
+    }
+
+    public boolean getOffsetTranslationEnabled() {
+        return getBoolean(OFFSET_TRANSLATION_ENABLE_CONFIG);
+    }
+
+    public List<Pattern> getOffsetTranslationGroups() {
+        return patterns(OFFSET_TRANSLATION_GROUPS_CONFIG);
+    }
+
+    public List<Pattern> getOffsetTranslationGroupsExclude() {
+        return patterns(OFFSET_TRANSLATION_GROUPS_EXCLUDE_CONFIG);
+    }
+
+    public long getOffsetTranslationIntervalMs() {
+        return getLong(OFFSET_TRANSLATION_INTERVAL_MS_CONFIG);
+    }
+
+    public long getOffsetTranslationSyncIntervalMs() {
+        return getLong(OFFSET_TRANSLATION_SYNC_INTERVAL_MS_CONFIG);
+    }
+
+    /** The sync topic for a connector: configured, or derived from the connector name. */
+    public String getOffsetSyncsTopic(String connectorName) {
+        String topic = getString(OFFSET_TRANSLATION_SYNCS_TOPIC_CONFIG);
+        return blank(topic) ? "_replicator-offset-syncs." + connectorName : topic.trim();
+    }
+
+    private List<Pattern> patterns(String key) {
+        List<Pattern> patterns = new ArrayList<>();
+        for (String regex : getList(key)) {
+            if (blank(regex)) {
+                continue;
+            }
+            try {
+                patterns.add(Pattern.compile(regex.trim()));
+            } catch (PatternSyntaxException e) {
+                throw new ConfigException(key, regex, "invalid regular expression: " + e.getDescription());
+            }
+        }
+        return patterns;
     }
 
     // ------------------------------------------------------------------ assignment and exactly-once

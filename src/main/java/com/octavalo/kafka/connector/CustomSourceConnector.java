@@ -45,6 +45,11 @@ public class CustomSourceConnector extends SourceConnector {
     /** Task config key carrying the fixed partitions of a task with static assignment: "topic:p,topic:p". */
     static final String TASK_PARTITIONS_CONFIG = "task.partitions";
 
+    /** Task config keys for the failover features, set by the connector. */
+    static final String TASK_SOURCE_CLUSTER_ID_CONFIG = "task.source.cluster.id";
+    static final String TASK_TARGET_CLUSTER_ID_CONFIG = "task.target.cluster.id";
+    static final String TASK_OFFSET_SYNCS_TOPIC_CONFIG = "task.offset.syncs.topic";
+
     private static final long ADMIN_TIMEOUT_MS = 30_000;
 
     private CustomSourceConnectorConfig config;
@@ -61,6 +66,17 @@ public class CustomSourceConnector extends SourceConnector {
     /** Source partition count per replicated topic; only tracked with static assignment. */
     private volatile Map<String, Integer> currentPartitions = Collections.emptyMap();
     private boolean staticAssignment;
+    private String sourceClusterId;
+    private String targetClusterId;
+    private String syncsTopic;
+    private OffsetTranslator offsetTranslator;
+    private Function<Properties, org.apache.kafka.clients.consumer.Consumer<byte[], byte[]>> syncsConsumerFactory =
+            OffsetTranslator::defaultConsumer;
+
+    /** For tests: replaces how the consumer of the offset syncs topic is created. */
+    void setSyncsConsumerFactory(Function<Properties, org.apache.kafka.clients.consumer.Consumer<byte[], byte[]>> factory) {
+        this.syncsConsumerFactory = factory;
+    }
 
     /** For tests: replaces how Admin clients for the source and target clusters are created. */
     void setAdminFactory(Function<Properties, Admin> adminFactory) {
@@ -122,6 +138,13 @@ public class CustomSourceConnector extends SourceConnector {
                         config.isExactlyOnceRequired() ? " (exactly-once)" : "", currentPartitions);
             }
 
+            if (config.getOffsetTranslationEnabled()) {
+                syncsTopic = config.getOffsetSyncsTopic(connectorName());
+                OffsetTranslator.ensureSyncsTopic(targetAdmin, syncsTopic);
+                offsetTranslator = OffsetTranslator.create(config, namer, sourceAdmin, targetAdmin,
+                        () -> currentTopics, syncsTopic, syncsConsumerFactory);
+            }
+
             if (sourceAdmin != null) {
                 long interval = config.getTopicPollIntervalMs();
                 topicMonitor = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -130,6 +153,12 @@ public class CustomSourceConnector extends SourceConnector {
                     return thread;
                 });
                 topicMonitor.scheduleWithFixedDelay(this::refreshTopics, interval, interval, TimeUnit.MILLISECONDS);
+                if (offsetTranslator != null) {
+                    long translation = config.getOffsetTranslationIntervalMs();
+                    OffsetTranslator translator = offsetTranslator;
+                    topicMonitor.scheduleWithFixedDelay(translator::run, translation, translation, TimeUnit.MILLISECONDS);
+                    log.info("Translating consumer group offsets every {} ms (offset syncs in '{}')", translation, syncsTopic);
+                }
             }
 
             log.info("CustomSourceConnector started successfully");
@@ -165,6 +194,8 @@ public class CustomSourceConnector extends SourceConnector {
         }
         String sourceId = sourceAdmin.describeCluster().clusterId().get(ADMIN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         String targetId = targetAdmin.describeCluster().clusterId().get(ADMIN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        sourceClusterId = sourceId;
+        targetClusterId = targetId;
         if (sourceId == null || !sourceId.equals(targetId)) {
             return false;
         }
@@ -263,6 +294,29 @@ public class CustomSourceConnector extends SourceConnector {
         return currentTopics;
     }
 
+    OffsetTranslator offsetTranslator() {
+        return offsetTranslator;
+    }
+
+    private String connectorName() {
+        String name = configProps.get("name");
+        return name == null || name.trim().isEmpty() ? config.getSourceGroupId() : name.trim();
+    }
+
+    /** Settings every task gets: the connector config plus what the connector found out. */
+    private Map<String, String> baseTaskConfig(int taskId) {
+        Map<String, String> taskConfig = new HashMap<>(configProps);
+        taskConfig.put("task.id", String.valueOf(taskId));
+        if (sourceClusterId != null && targetClusterId != null) {
+            taskConfig.put(TASK_SOURCE_CLUSTER_ID_CONFIG, sourceClusterId);
+            taskConfig.put(TASK_TARGET_CLUSTER_ID_CONFIG, targetClusterId);
+        }
+        if (syncsTopic != null) {
+            taskConfig.put(TASK_OFFSET_SYNCS_TOPIC_CONFIG, syncsTopic);
+        }
+        return taskConfig;
+    }
+
     // ------------------------------------------------------------------ exactly-once and validation
 
     /**
@@ -345,8 +399,7 @@ public class CustomSourceConnector extends SourceConnector {
             String topicList = String.join(",", topics);
             List<Map<String, String>> configs = new ArrayList<>();
             for (int i = 0; i < maxTasks; i++) {
-                Map<String, String> taskConfig = new HashMap<>(configProps);
-                taskConfig.put("task.id", String.valueOf(i));
+                Map<String, String> taskConfig = baseTaskConfig(i);
                 taskConfig.put(TASK_TOPICS_CONFIG, topicList);
                 configs.add(taskConfig);
                 log.debug("Created task configuration for task {}", i);
@@ -390,8 +443,7 @@ public class CustomSourceConnector extends SourceConnector {
         }
         List<Map<String, String>> configs = new ArrayList<>();
         for (int i = 0; i < tasks; i++) {
-            Map<String, String> taskConfig = new HashMap<>(configProps);
-            taskConfig.put("task.id", String.valueOf(i));
+            Map<String, String> taskConfig = baseTaskConfig(i);
             taskConfig.put(TASK_TOPICS_CONFIG, String.join(",", topicsPerTask.get(i)));
             taskConfig.put(TASK_PARTITIONS_CONFIG, String.join(",", perTask.get(i)));
             configs.add(taskConfig);
@@ -425,6 +477,13 @@ public class CustomSourceConnector extends SourceConnector {
             }
             topicMonitor = null;
         }
+        if (offsetTranslator != null) {
+            offsetTranslator.close();
+            offsetTranslator = null;
+        }
+        syncsTopic = null;
+        sourceClusterId = null;
+        targetClusterId = null;
         closeQuietly(sourceAdmin);
         closeQuietly(targetAdmin);
         sourceAdmin = null;

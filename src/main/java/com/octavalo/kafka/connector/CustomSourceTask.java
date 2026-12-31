@@ -7,6 +7,11 @@ import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.Producer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
@@ -14,7 +19,9 @@ import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.errors.InterruptException;
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.apache.kafka.common.errors.WakeupException;
+import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.errors.RetriableException;
@@ -25,11 +32,13 @@ import org.apache.kafka.connect.storage.OffsetStorageReader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +46,7 @@ import java.util.OptionalLong;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -56,6 +66,8 @@ public class CustomSourceTask extends SourceTask {
 
     private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(30);
     private static final long TARGET_DESCRIBE_TIMEOUT_MS = 30_000;
+    /** How often replication progress is committed to the source consumer group. */
+    static final long SOURCE_COMMIT_INTERVAL_MS = 5_000;
     /** How often partitions waiting for their target topic are rechecked. */
     static final long PENDING_CHECK_INTERVAL_MS = 5_000;
 
@@ -86,6 +98,26 @@ public class CustomSourceTask extends SourceTask {
     private LongSupplier clock = System::currentTimeMillis;
     /** Set by the rebalance listener (which runs inside consumer.poll) and thrown from poll(). */
     private volatile ConnectException assignmentFailure;
+    // ---- failover (Phase 4)
+    private String sourceClusterId;
+    private String targetClusterId;
+    private boolean provenanceHeaders;
+    private boolean offsetStartConsumer;
+    private boolean commitToSource;
+    /** Next offset per source partition whose records the target acknowledged; written from the producer thread. */
+    private final Map<TopicPartition, Long> acknowledged = new ConcurrentHashMap<>();
+    private final Map<TopicPartition, Long> committedToSource = new HashMap<>();
+    private long nextSourceCommit;
+    private Function<Properties, Producer<byte[], byte[]>> syncProducerFactory = KafkaProducer::new;
+    private volatile Producer<byte[], byte[]> syncProducer;
+    private String syncsTopic;
+    private OffsetSyncs.Emitter syncEmitter;
+
+    /** For tests: replaces how the producer for offset syncs is created. */
+    void setSyncProducerFactory(Function<Properties, Producer<byte[], byte[]>> factory) {
+        this.syncProducerFactory = factory;
+    }
+
     /** JMX metrics of this task; created in start(), closed in stop(). */
     private volatile ReplicatorMetrics metrics;
 
@@ -138,6 +170,7 @@ public class CustomSourceTask extends SourceTask {
             log.info("Task ID: {}", taskId);
             closeMetrics();
             metrics = new ReplicatorMetrics(props.getOrDefault("name", config.getSourceGroupId()), taskId);
+            startFailoverFeatures(props);
 
             Properties targetAdminProps = config.getTargetAdminProperties();
             if (targetAdminProps != null) {
@@ -182,6 +215,34 @@ public class CustomSourceTask extends SourceTask {
             closeConsumer();
             closeMetrics();
             throw new ConnectException("Failed to start task: " + e.getMessage(), e);
+        }
+    }
+
+    private void startFailoverFeatures(Map<String, String> props) {
+        sourceClusterId = props.get(CustomSourceConnector.TASK_SOURCE_CLUSTER_ID_CONFIG);
+        targetClusterId = props.get(CustomSourceConnector.TASK_TARGET_CLUSTER_ID_CONFIG);
+        provenanceHeaders = config.getProvenanceHeaderEnabled();
+        if (provenanceHeaders && (sourceClusterId == null || targetClusterId == null)) {
+            throw new ConnectException(CustomSourceConnectorConfig.PROVENANCE_HEADER_ENABLE_CONFIG
+                    + "=true but the connector did not pass the cluster IDs; is target.bootstrap.servers reachable?");
+        }
+        offsetStartConsumer = config.isOffsetStartConsumer();
+        commitToSource = config.getSourceOffsetCommit();
+        acknowledged.clear();
+        committedToSource.clear();
+        nextSourceCommit = clock.getAsLong() + SOURCE_COMMIT_INTERVAL_MS;
+
+        syncsTopic = props.get(CustomSourceConnector.TASK_OFFSET_SYNCS_TOPIC_CONFIG);
+        if (config.getOffsetTranslationEnabled() && syncsTopic != null) {
+            Properties producerProps = config.getTargetAdminProperties();
+            producerProps.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
+            producerProps.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName());
+            producerProps.put(ProducerConfig.ACKS_CONFIG, "all");
+            producerProps.put(ProducerConfig.LINGER_MS_CONFIG, "100");
+            producerProps.put(ProducerConfig.CLIENT_ID_CONFIG, config.getSourceGroupId() + "-offset-syncs-" + taskId);
+            syncProducer = syncProducerFactory.apply(producerProps);
+            syncEmitter = new OffsetSyncs.Emitter(config.getOffsetTranslationSyncIntervalMs());
+            log.info("Recording offset syncs in '{}' on the target cluster", syncsTopic);
         }
     }
 
@@ -234,13 +295,21 @@ public class CustomSourceTask extends SourceTask {
 
     private void seekToStoredOffsets(Collection<TopicPartition> partitions) {
         Map<TopicPartition, Long> stored = loadStoredOffsets(partitions);
+        Map<TopicPartition, OffsetAndMetadata> groupOffsets = offsetStartConsumer
+                ? consumer.committed(new HashSet<>(partitions)) : Collections.emptyMap();
         for (TopicPartition tp : partitions) {
+            OffsetAndMetadata committed = groupOffsets == null ? null : groupOffsets.get(tp);
             Long offset = stored.get(tp);
-            if (offset != null) {
+            if (committed != null) {
+                consumer.seek(tp, committed.offset());
+                log.info("Resuming {} from offset {} committed in consumer group '{}' (offset.start=consumer)",
+                        tp, committed.offset(), config.getSourceGroupId());
+            } else if (offset != null) {
                 consumer.seek(tp, offset);
                 log.info("Resuming {} from stored offset {}", tp, offset);
             } else {
-                log.info("No stored offset for {}, starting from the earliest offset", tp);
+                log.info("No stored offset for {}: starting from the offset committed in consumer group '{}', "
+                        + "or else from auto.offset.reset", tp, config.getSourceGroupId());
             }
         }
     }
@@ -304,6 +373,7 @@ public class CustomSourceTask extends SourceTask {
             // The rebalance listener runs inside consumer.poll(); never emit records after it rejected an assignment
             throwIfAssignmentFailed();
             updateLagMetrics();
+            maybeCommitToSource(false);
 
             if (records.isEmpty()) {
                 log.trace("No records available in this poll cycle");
@@ -313,9 +383,61 @@ public class CustomSourceTask extends SourceTask {
             log.debug("Polled {} records", records.count());
             List<SourceRecord> sourceRecords = new ArrayList<>(records.count());
             for (ConsumerRecord<byte[], byte[]> record : records) {
+                if (provenanceHeaders && originatesFromTarget(record)) {
+                    // Copied from the target cluster in the first place: copying it back would loop forever
+                    continue;
+                }
                 sourceRecords.add(toSourceRecord(record));
             }
-            return sourceRecords;
+            return sourceRecords.isEmpty() ? null : sourceRecords;
+        }
+    }
+
+    private boolean originatesFromTarget(ConsumerRecord<byte[], byte[]> record) {
+        Header header = record.headers() == null ? null : record.headers().lastHeader(CustomSourceConnectorConfig.PROVENANCE_HEADER);
+        if (header == null || header.value() == null) {
+            return false;
+        }
+        String value = new String(header.value(), StandardCharsets.UTF_8);
+        int comma = value.indexOf(',');
+        return targetClusterId.equals(comma < 0 ? value : value.substring(0, comma));
+    }
+
+    /**
+     * Commits the offsets of acknowledged records to the source consumer group (on the poll thread, since the
+     * consumer isn't thread-safe). Asynchronous during polling, synchronous when partitions are revoked or the
+     * task stops.
+     */
+    private void maybeCommitToSource(boolean now) {
+        if (!commitToSource || consumer == null || (!now && clock.getAsLong() < nextSourceCommit)) {
+            return;
+        }
+        nextSourceCommit = clock.getAsLong() + SOURCE_COMMIT_INTERVAL_MS;
+        Set<TopicPartition> assignment = consumer.assignment();
+        Map<TopicPartition, OffsetAndMetadata> offsets = new HashMap<>();
+        for (Map.Entry<TopicPartition, Long> entry : acknowledged.entrySet()) {
+            TopicPartition tp = entry.getKey();
+            if ((assignment == null || assignment.contains(tp)) && !entry.getValue().equals(committedToSource.get(tp))) {
+                offsets.put(tp, new OffsetAndMetadata(entry.getValue()));
+            }
+        }
+        if (offsets.isEmpty()) {
+            return;
+        }
+        try {
+            if (now) {
+                consumer.commitSync(offsets, Duration.ofSeconds(10));
+            } else {
+                consumer.commitAsync(offsets, (committed, error) -> {
+                    if (error != null) {
+                        log.debug("Could not commit replication progress to the source group: {}", error.getMessage());
+                    }
+                });
+            }
+            offsets.forEach((tp, offset) -> committedToSource.put(tp, offset.offset()));
+        } catch (Exception e) {
+            // Only for monitoring and offset.start=consumer; Connect's offsets are what the task resumes from
+            log.debug("Could not commit replication progress to the source group: {}", e.getMessage());
         }
     }
 
@@ -349,7 +471,18 @@ public class CustomSourceTask extends SourceTask {
             return;
         }
         ReplicatedRecord replicated = (ReplicatedRecord) record;
-        current.recordReplicated(replicated.source, replicated.bytes, replicated.sourceTimestamp, clock.getAsLong());
+        long now = clock.getAsLong();
+        current.recordReplicated(replicated.source, replicated.bytes, replicated.sourceTimestamp, now);
+        acknowledged.merge(replicated.source, replicated.recordOffset + 1, Math::max);
+        Producer<byte[], byte[]> producer = syncProducer;
+        if (producer != null && metadata.hasOffset() && syncEmitter.shouldEmit(replicated.source, now)) {
+            producer.send(new ProducerRecord<>(syncsTopic, OffsetSyncs.key(replicated.source),
+                    OffsetSyncs.value(replicated.recordOffset, metadata.offset())), (meta, error) -> {
+                if (error != null) {
+                    log.warn("Could not record offset sync for {}: {}", replicated.source, error.getMessage());
+                }
+            });
+        }
     }
 
     private void throwIfAssignmentFailed() {
@@ -527,6 +660,13 @@ public class CustomSourceTask extends SourceTask {
         if (record.headers() != null) {
             record.headers().forEach(h -> headers.add(h.key(), h.value(), Schema.OPTIONAL_BYTES_SCHEMA));
         }
+        // A record that already has an origin (copied here from a third cluster) keeps it
+        if (provenanceHeaders && (record.headers() == null
+                || record.headers().lastHeader(CustomSourceConnectorConfig.PROVENANCE_HEADER) == null)) {
+            String origin = sourceClusterId + "," + record.topic() + "," + record.partition() + "," + record.offset();
+            headers.add(CustomSourceConnectorConfig.PROVENANCE_HEADER, origin.getBytes(StandardCharsets.UTF_8),
+                    Schema.OPTIONAL_BYTES_SCHEMA);
+        }
 
         Integer targetPartition = preservePartitions ? record.partition() : null;
         // A negative timestamp means the source record has none; the producer would reject it
@@ -534,7 +674,7 @@ public class CustomSourceTask extends SourceTask {
 
         long bytes = (record.key() == null ? 0 : record.key().length) + (record.value() == null ? 0 : record.value().length);
         return new ReplicatedRecord(
-                new TopicPartition(record.topic(), record.partition()), record.timestamp(), bytes,
+                new TopicPartition(record.topic(), record.partition()), record.offset(), record.timestamp(), bytes,
                 sourcePartition(record.topic(), record.partition()),
                 Collections.singletonMap(OFFSET_KEY, record.offset() + 1),
                 targetTopicFor(record.topic()),
@@ -553,14 +693,16 @@ public class CustomSourceTask extends SourceTask {
      */
     static final class ReplicatedRecord extends SourceRecord {
         final TopicPartition source;
+        final long recordOffset;
         final long sourceTimestamp;
         final long bytes;
 
-        ReplicatedRecord(TopicPartition source, long sourceTimestamp, long bytes, Map<String, ?> sourcePartition,
+        ReplicatedRecord(TopicPartition source, long recordOffset, long sourceTimestamp, long bytes, Map<String, ?> sourcePartition,
                          Map<String, ?> sourceOffset, String topic, Integer partition, Schema keySchema, Object key,
                          Schema valueSchema, Object value, Long timestamp, Iterable<org.apache.kafka.connect.header.Header> headers) {
             super(sourcePartition, sourceOffset, topic, partition, keySchema, key, valueSchema, value, timestamp, headers);
             this.source = source;
+            this.recordOffset = recordOffset;
             this.sourceTimestamp = sourceTimestamp;
             this.bytes = bytes;
         }
@@ -626,6 +768,12 @@ public class CustomSourceTask extends SourceTask {
         public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
             log.info("Task {} partitions revoked: {}", taskId, partitions);
             pending.keySet().removeAll(partitions);
+            maybeCommitToSource(true);
+            acknowledged.keySet().removeAll(partitions);
+            committedToSource.keySet().removeAll(partitions);
+            if (syncEmitter != null) {
+                syncEmitter.forget(partitions);
+            }
             ReplicatorMetrics current = metrics;
             if (current != null) {
                 current.removePartitions(partitions);
@@ -687,9 +835,19 @@ public class CustomSourceTask extends SourceTask {
                     targetAdmin = null;
                 }
             }
+            Producer<byte[], byte[]> producer = syncProducer;
+            syncProducer = null;
+            if (producer != null) {
+                try {
+                    producer.close(CLOSE_TIMEOUT);
+                } catch (Exception e) {
+                    log.warn("Error closing the offset syncs producer: {}", e.getMessage());
+                }
+            }
             if (consumer == null) {
                 return;
             }
+            maybeCommitToSource(true);
             try {
                 log.debug("Closing Kafka consumer");
                 consumer.close(CLOSE_TIMEOUT);
