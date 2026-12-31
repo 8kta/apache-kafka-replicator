@@ -209,6 +209,18 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
             + "only the replicator writes to the copies. ACLs are added, never removed. Requires "
             + "target.bootstrap.servers, an authorizer on both clusters, and permission to describe and create ACLs";
 
+    public static final String SCHEMA_REGISTRY_SOURCE_URL_CONFIG = "schema.registry.source.url";
+    public static final String SCHEMA_REGISTRY_TARGET_URL_CONFIG = "schema.registry.target.url";
+    private static final String SCHEMA_REGISTRY_URL_DOC = "Schema Registry URLs of the source and target clusters. "
+            + "When both are set, records in Confluent's wire format get their schema registered in the target "
+            + "registry and their schema ID rewritten to the target's. Leave them unset when both clusters share a "
+            + "registry (or the target's is a synced copy)";
+    public static final String SCHEMA_REGISTRY_SOURCE_AUTH_CONFIG = "schema.registry.source.basic.auth.user.info";
+    public static final String SCHEMA_REGISTRY_TARGET_AUTH_CONFIG = "schema.registry.target.basic.auth.user.info";
+    private static final String SCHEMA_REGISTRY_AUTH_DOC = "user:password for HTTP basic authentication with the registry";
+    public static final String SCHEMA_REGISTRY_TRANSLATE_KEYS_CONFIG = "schema.registry.translate.keys";
+    private static final String SCHEMA_REGISTRY_TRANSLATE_KEYS_DOC = "Translate schema IDs in record keys too, not only values";
+
     public static final String HEARTBEATS_ENABLE_CONFIG = "heartbeats.enable";
     private static final String HEARTBEATS_ENABLE_DOC = "Write a heartbeat record to a topic on the source cluster "
             + "every heartbeats.interval.ms and replicate it like any other topic. The task metric "
@@ -329,6 +341,10 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
         if (getProvenanceHeaderEnabled() && getTargetBootstrapServers() == null) {
             throw new ConfigException(PROVENANCE_HEADER_ENABLE_CONFIG, true,
                     "requires " + TARGET_BOOTSTRAP_SERVERS_CONFIG + " (records from the target cluster are recognised by its cluster ID)");
+        }
+        if (blank(getString(SCHEMA_REGISTRY_SOURCE_URL_CONFIG)) != blank(getString(SCHEMA_REGISTRY_TARGET_URL_CONFIG))) {
+            throw new ConfigException(SCHEMA_REGISTRY_TARGET_URL_CONFIG, getString(SCHEMA_REGISTRY_TARGET_URL_CONFIG),
+                    SCHEMA_REGISTRY_SOURCE_URL_CONFIG + " and " + SCHEMA_REGISTRY_TARGET_URL_CONFIG + " must be set together");
         }
         if (getAclSyncEnabled() && getTargetBootstrapServers() == null) {
             throw new ConfigException(ACL_SYNC_ENABLE_CONFIG, true, "requires " + TARGET_BOOTSTRAP_SERVERS_CONFIG);
@@ -523,6 +539,11 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                 .define(OFFSET_TRANSLATION_SYNCS_TOPIC_CONFIG, Type.STRING, null, Importance.LOW,
                         OFFSET_TRANSLATION_SYNCS_TOPIC_DOC)
                 .define(ACL_SYNC_ENABLE_CONFIG, Type.BOOLEAN, false, Importance.MEDIUM, ACL_SYNC_ENABLE_DOC)
+                .define(SCHEMA_REGISTRY_SOURCE_URL_CONFIG, Type.STRING, null, Importance.MEDIUM, SCHEMA_REGISTRY_URL_DOC)
+                .define(SCHEMA_REGISTRY_TARGET_URL_CONFIG, Type.STRING, null, Importance.MEDIUM, SCHEMA_REGISTRY_URL_DOC)
+                .define(SCHEMA_REGISTRY_SOURCE_AUTH_CONFIG, Type.PASSWORD, null, Importance.LOW, SCHEMA_REGISTRY_AUTH_DOC)
+                .define(SCHEMA_REGISTRY_TARGET_AUTH_CONFIG, Type.PASSWORD, null, Importance.LOW, SCHEMA_REGISTRY_AUTH_DOC)
+                .define(SCHEMA_REGISTRY_TRANSLATE_KEYS_CONFIG, Type.BOOLEAN, true, Importance.LOW, SCHEMA_REGISTRY_TRANSLATE_KEYS_DOC)
                 .define(HEARTBEATS_ENABLE_CONFIG, Type.BOOLEAN, false, Importance.MEDIUM, HEARTBEATS_ENABLE_DOC)
                 .define(HEARTBEATS_TOPIC_CONFIG, Type.STRING, null, Importance.LOW, HEARTBEATS_TOPIC_DOC)
                 .define(HEARTBEATS_INTERVAL_MS_CONFIG, Type.LONG, 1_000L, ConfigDef.Range.atLeast(100),
@@ -802,6 +823,31 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
     public String getOffsetSyncsTopic(String connectorName) {
         String topic = getString(OFFSET_TRANSLATION_SYNCS_TOPIC_CONFIG);
         return blank(topic) ? "_replicator-offset-syncs." + connectorName : topic.trim();
+    }
+
+    /** True when schema IDs are translated between two registries. */
+    public boolean getSchemaTranslationEnabled() {
+        return !blank(getString(SCHEMA_REGISTRY_SOURCE_URL_CONFIG)) && !blank(getString(SCHEMA_REGISTRY_TARGET_URL_CONFIG));
+    }
+
+    public String getSchemaRegistrySourceUrl() {
+        return getString(SCHEMA_REGISTRY_SOURCE_URL_CONFIG).trim();
+    }
+
+    public String getSchemaRegistryTargetUrl() {
+        return getString(SCHEMA_REGISTRY_TARGET_URL_CONFIG).trim();
+    }
+
+    public String getSchemaRegistrySourceAuth() {
+        return passwordValue(SCHEMA_REGISTRY_SOURCE_AUTH_CONFIG);
+    }
+
+    public String getSchemaRegistryTargetAuth() {
+        return passwordValue(SCHEMA_REGISTRY_TARGET_AUTH_CONFIG);
+    }
+
+    public boolean getSchemaRegistryTranslateKeys() {
+        return getBoolean(SCHEMA_REGISTRY_TRANSLATE_KEYS_CONFIG);
     }
 
     public boolean getAclSyncEnabled() {

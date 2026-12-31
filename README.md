@@ -50,6 +50,7 @@ apache-kafka-replicator/
 - **Consumer failover**: Consumer group offsets are translated to the target cluster, so applications can switch clusters and continue where they were
 - **Two-way replication**: Provenance headers stop records from looping between clusters that replicate to each other
 - **Start position**: Resume from Connect's offsets or from a source consumer group; progress is committed to the source group so lag shows in standard tools
+- **Schema Registry translation**: With a registry per cluster, schemas are registered in the target and schema IDs rewritten
 - **ACL sync**: Topic ACLs follow the topics to the target cluster (read-only on the copies)
 - **Heartbeats**: Replication liveness is measured end to end, even when topics are idle
 - **Monitoring**: Replication latency, throughput and lag per task and per source partition, over JMX and Prometheus
@@ -122,7 +123,15 @@ header.converter=org.apache.kafka.connect.converters.ByteArrayConverter
 ```
 Set `converter.check=false` to allow other converters anyway.
 
-**Schema Registry:** records are copied byte for byte, including the schema ID that Avro/Protobuf/JSON Schema serializers put in front of each value. Consumers of the target topics must use a Schema Registry that resolves the same IDs to the same schemas: either the same registry as the source, or one kept in sync with it (Confluent Schema Linking or registry replication). The connector does not copy schemas.
+**Schema Registry:** records are copied byte for byte, including the schema ID that Avro/Protobuf/JSON Schema serializers put in front of each value. There are two ways to set this up:
+- **One registry for both clusters** (or the target's registry is a synced copy, e.g. Confluent Schema Linking): nothing to configure.
+- **A registry per cluster:** set `schema.registry.source.url` and `schema.registry.target.url` (plus `schema.registry.source.basic.auth.user.info` / `schema.registry.target.basic.auth.user.info` if needed). For each record in Confluent's wire format (byte 0, then a 4-byte schema ID), the connector registers the schema in the target registry and rewrites the ID; the payload is not touched, and records not in that format are copied unchanged.
+  - Subjects: a schema registered under `<topic>-key` / `<topic>-value` goes to the renamed topic's subject (`dc1.orders-value`); other subjects (record-name strategies) keep their name. Referenced schemas (Avro references, Protobuf imports, JSON Schema `$ref`) are registered first, under their own subjects.
+  - IDs are cached per task, so the registries are only called the first time a schema is seen.
+  - Keys are translated too unless `schema.registry.translate.keys=false`.
+  - If a registry can't be reached, the task reads the batch again and retries; nothing is skipped. If the target registry rejects a schema (e.g. its compatibility rules), the task fails with the registry's message.
+  - A schema ID the source registry doesn't know is left as it is (the bytes only looked like the wire format), with one warning per ID.
+
 
 **Topic selection and naming:**
 - `topics`: Comma-separated source topic names.
@@ -543,6 +552,10 @@ The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Ka
 `AclSyncIT` (both test clusters run Kafka's `StandardAuthorizer`):
 
 21. Topic ACLs are copied to the renamed topics: `WRITE` dropped, `ALL` turned into `READ`, `DENY` kept, prefixed ACLs translated, and an ACL added later is copied within a poll interval
+
+`SchemaRegistryIT` runs a Schema Registry per cluster (`confluentinc/cp-schema-registry:7.6.1`, override with `-Dschema.registry.image=...`):
+
+22. Keys and values get the target registry's schema IDs (which differ from the source's), payloads are unchanged, the schemas and their references are registered in the target under the renamed topic's subjects, and data not in the wire format is copied as is
 
 `UpgradeIT` upgrades a running deployment from the original version (`src/test/resources/upgrade/kafka-connector-1.0.0-9a250b8.jar`, built from commit `9a250b8` on `main`): a Connect worker with the old jar replicates, is stopped, and a worker with the new jar joins the same Connect cluster and takes over:
 

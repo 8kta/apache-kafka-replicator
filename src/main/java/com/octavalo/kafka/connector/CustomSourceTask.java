@@ -113,6 +113,14 @@ public class CustomSourceTask extends SourceTask {
     private String syncsTopic;
     private OffsetSyncs.Emitter syncEmitter;
     private String heartbeatsTopic;
+    private SchemaTranslator schemaTranslator;
+    private boolean translateKeys;
+    private java.util.function.BiFunction<String, String, SchemaRegistryClient> registryFactory = SchemaRegistryClient.Http::new;
+
+    /** For tests: replaces how Schema Registry clients are created (url, basic auth). */
+    void setRegistryFactory(java.util.function.BiFunction<String, String, SchemaRegistryClient> factory) {
+        this.registryFactory = factory;
+    }
 
     /** For tests: replaces how the producer for offset syncs is created. */
     void setSyncProducerFactory(Function<Properties, Producer<byte[], byte[]>> factory) {
@@ -234,6 +242,14 @@ public class CustomSourceTask extends SourceTask {
         nextSourceCommit = clock.getAsLong() + SOURCE_COMMIT_INTERVAL_MS;
 
         heartbeatsTopic = props.get(CustomSourceConnector.TASK_HEARTBEATS_TOPIC_CONFIG);
+        schemaTranslator = null;
+        if (config.getSchemaTranslationEnabled()) {
+            schemaTranslator = new SchemaTranslator(
+                    registryFactory.apply(config.getSchemaRegistrySourceUrl(), config.getSchemaRegistrySourceAuth()),
+                    registryFactory.apply(config.getSchemaRegistryTargetUrl(), config.getSchemaRegistryTargetAuth()), namer);
+            translateKeys = config.getSchemaRegistryTranslateKeys();
+            log.info("Translating schema IDs from {} to {}", config.getSchemaRegistrySourceUrl(), config.getSchemaRegistryTargetUrl());
+        }
         syncsTopic = props.get(CustomSourceConnector.TASK_OFFSET_SYNCS_TOPIC_CONFIG);
         if (config.getOffsetTranslationEnabled() && syncsTopic != null) {
             Properties producerProps = config.getTargetAdminProperties();
@@ -384,12 +400,24 @@ public class CustomSourceTask extends SourceTask {
 
             log.debug("Polled {} records", records.count());
             List<SourceRecord> sourceRecords = new ArrayList<>(records.count());
-            for (ConsumerRecord<byte[], byte[]> record : records) {
-                if (provenanceHeaders && originatesFromTarget(record)) {
-                    // Copied from the target cluster in the first place: copying it back would loop forever
-                    continue;
+            try {
+                for (ConsumerRecord<byte[], byte[]> record : records) {
+                    if (provenanceHeaders && originatesFromTarget(record)) {
+                        // Copied from the target cluster in the first place: copying it back would loop forever
+                        continue;
+                    }
+                    sourceRecords.add(toSourceRecord(record));
                 }
-                sourceRecords.add(toSourceRecord(record));
+            } catch (java.io.IOException e) {
+                // Nothing of this batch has been handed to Connect: read it again on the next poll
+                for (TopicPartition tp : records.partitions()) {
+                    consumer.seek(tp, records.records(tp).get(0).offset());
+                }
+                if (e instanceof SchemaRegistryClient.RejectedException) {
+                    throw new ConnectException("The target Schema Registry rejected a schema: " + e.getMessage(), e);
+                }
+                log.warn("Schema Registry not reachable, retrying: {}", e.getMessage());
+                throw new RetriableException("Schema Registry not reachable: " + e.getMessage(), e);
             }
             return sourceRecords.isEmpty() ? null : sourceRecords;
         }
@@ -660,7 +688,7 @@ public class CustomSourceTask extends SourceTask {
         return targetTopics.computeIfAbsent(sourceTopic, namer::targetTopic);
     }
 
-    private SourceRecord toSourceRecord(ConsumerRecord<byte[], byte[]> record) {
+    private SourceRecord toSourceRecord(ConsumerRecord<byte[], byte[]> record) throws java.io.IOException {
         ConnectHeaders headers = new ConnectHeaders();
         if (record.headers() != null) {
             record.headers().forEach(h -> headers.add(h.key(), h.value(), Schema.OPTIONAL_BYTES_SCHEMA));
@@ -678,6 +706,14 @@ public class CustomSourceTask extends SourceTask {
         Long timestamp = preserveTimestamps && record.timestamp() >= 0 ? record.timestamp() : null;
 
         long bytes = (record.key() == null ? 0 : record.key().length) + (record.value() == null ? 0 : record.value().length);
+        byte[] key = record.key();
+        byte[] value = record.value();
+        if (schemaTranslator != null) {
+            if (translateKeys) {
+                key = schemaTranslator.translate(record.topic(), true, key);
+            }
+            value = schemaTranslator.translate(record.topic(), false, value);
+        }
         return new ReplicatedRecord(
                 new TopicPartition(record.topic(), record.partition()), record.offset(), record.timestamp(), bytes,
                 sourcePartition(record.topic(), record.partition()),
@@ -685,9 +721,9 @@ public class CustomSourceTask extends SourceTask {
                 targetTopicFor(record.topic()),
                 targetPartition,
                 Schema.OPTIONAL_BYTES_SCHEMA,
-                record.key(),
+                key,
                 Schema.OPTIONAL_BYTES_SCHEMA,
-                record.value(),
+                value,
                 timestamp,
                 headers);
     }
