@@ -50,6 +50,7 @@ apache-kafka-replicator/
 - **Consumer failover**: Consumer group offsets are translated to the target cluster, so applications can switch clusters and continue where they were
 - **Two-way replication**: Provenance headers stop records from looping between clusters that replicate to each other
 - **Start position**: Resume from Connect's offsets or from a source consumer group; progress is committed to the source group so lag shows in standard tools
+- **ACL sync**: Topic ACLs follow the topics to the target cluster (read-only on the copies)
 - **Heartbeats**: Replication liveness is measured end to end, even when topics are idle
 - **Monitoring**: Replication latency, throughput and lag per task and per source partition, over JMX and Prometheus
 - **Docker image**: A Connect worker with the plugin and a Prometheus endpoint, configured through environment variables
@@ -157,6 +158,12 @@ Set `converter.check=false` to allow other converters anyway.
   - Every `offset.translation.interval.ms` (default 60000), the connector reads the committed offsets of the source consumer groups selected by `offset.translation.groups` / `offset.translation.groups.exclude` (regex lists; the replicator's own group, `connect-*` and `console-consumer-*` are excluded), translates them, and commits them to the same group on the target cluster for the renamed topics.
   - It writes only to groups with no active members on the target, and never moves a group backwards. A translation never skips records: after failing over, a consumer reads again at most about one sync interval of records per partition. A committed offset older than every sync still kept (more than a day behind) is not translated.
   - Failover procedure: stop the consumers on the source, wait one translation interval, start them against the target cluster with the same `group.id`. Use `auto.offset.reset=none` the first time to be sure they start from translated offsets.
+
+**ACL sync** (`acl.sync.enable`, default `false`, needs `target.bootstrap.servers`): every `topic.poll.interval.ms`, the topic ACLs of the replicated topics are added to their copies on the target. Following MirrorMaker 2:
+- `ALLOW WRITE` is not copied and `ALLOW ALL` becomes `ALLOW READ`, so only the replicator writes to the copies; `DENY` and other entries are copied as they are.
+- Literal ACLs follow the topic renaming; the wildcard `*` stays `*`; prefixed ACLs are copied only when `topic.rename.format` just adds a prefix (`dc1.${topic}`: prefix `ord` becomes `dc1.ord`).
+- ACLs are only added. Removing an ACL on the source does not remove it from the target.
+- Both clusters need an authorizer, and the replicator's principals need `DESCRIBE` on the source cluster's ACLs and `ALTER` on the target cluster's. Without an authorizer the sync logs a warning and turns itself off.
 
 **Same cluster:** source and target may be the same Kafka cluster (detected by cluster ID, confirmed by shared topic IDs, so clusters with a copied cluster ID are still told apart). `topic.rename.format` must then change the topic name, otherwise the connector refuses to start, and topics the connector produces (anything matching the rename format) are never selected again, so copies are not copied.
 
@@ -532,6 +539,10 @@ The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Ka
 18. Offset translation: a consumer group reads part of a topic on the source, commits, and continues on the target from the translated offsets without losing or re-reading any record. 18b: a group that is active on the target is left alone until its members leave
 19. Two-way replication of the same topic between two clusters with provenance headers: every record ends up exactly once on each side (without the headers the records loop and are duplicated)
 20. `offset.start=consumer` resumes from the source group's offset instead of Connect's, and the replicator's progress is committed to the source group
+
+`AclSyncIT` (both test clusters run Kafka's `StandardAuthorizer`):
+
+21. Topic ACLs are copied to the renamed topics: `WRITE` dropped, `ALL` turned into `READ`, `DENY` kept, prefixed ACLs translated, and an ACL added later is copied within a poll interval
 
 `UpgradeIT` upgrades a running deployment from the original version (`src/test/resources/upgrade/kafka-connector-1.0.0-9a250b8.jar`, built from commit `9a250b8` on `main`): a Connect worker with the old jar replicates, is stopped, and a worker with the new jar joins the same Connect cluster and takes over:
 

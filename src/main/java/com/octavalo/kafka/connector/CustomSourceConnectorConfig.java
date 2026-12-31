@@ -203,6 +203,12 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
     private static final String OFFSET_TRANSLATION_SYNCS_TOPIC_DOC = "Topic on the target cluster where the "
             + "offset mappings are kept. Default: _replicator-offset-syncs.<connector name>";
 
+    public static final String ACL_SYNC_ENABLE_CONFIG = "acl.sync.enable";
+    private static final String ACL_SYNC_ENABLE_DOC = "Copy the topic ACLs of replicated topics to their copies on the "
+            + "target, every topic.poll.interval.ms. ALLOW WRITE is not copied and ALLOW ALL becomes ALLOW READ, so "
+            + "only the replicator writes to the copies. ACLs are added, never removed. Requires "
+            + "target.bootstrap.servers, an authorizer on both clusters, and permission to describe and create ACLs";
+
     public static final String HEARTBEATS_ENABLE_CONFIG = "heartbeats.enable";
     private static final String HEARTBEATS_ENABLE_DOC = "Write a heartbeat record to a topic on the source cluster "
             + "every heartbeats.interval.ms and replicate it like any other topic. The task metric "
@@ -323,6 +329,9 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
         if (getProvenanceHeaderEnabled() && getTargetBootstrapServers() == null) {
             throw new ConfigException(PROVENANCE_HEADER_ENABLE_CONFIG, true,
                     "requires " + TARGET_BOOTSTRAP_SERVERS_CONFIG + " (records from the target cluster are recognised by its cluster ID)");
+        }
+        if (getAclSyncEnabled() && getTargetBootstrapServers() == null) {
+            throw new ConfigException(ACL_SYNC_ENABLE_CONFIG, true, "requires " + TARGET_BOOTSTRAP_SERVERS_CONFIG);
         }
         if (getOffsetTranslationEnabled()) {
             if (getTargetBootstrapServers() == null) {
@@ -513,6 +522,7 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                         Importance.LOW, OFFSET_TRANSLATION_SYNC_INTERVAL_MS_DOC)
                 .define(OFFSET_TRANSLATION_SYNCS_TOPIC_CONFIG, Type.STRING, null, Importance.LOW,
                         OFFSET_TRANSLATION_SYNCS_TOPIC_DOC)
+                .define(ACL_SYNC_ENABLE_CONFIG, Type.BOOLEAN, false, Importance.MEDIUM, ACL_SYNC_ENABLE_DOC)
                 .define(HEARTBEATS_ENABLE_CONFIG, Type.BOOLEAN, false, Importance.MEDIUM, HEARTBEATS_ENABLE_DOC)
                 .define(HEARTBEATS_TOPIC_CONFIG, Type.STRING, null, Importance.LOW, HEARTBEATS_TOPIC_DOC)
                 .define(HEARTBEATS_INTERVAL_MS_CONFIG, Type.LONG, 1_000L, ConfigDef.Range.atLeast(100),
@@ -792,6 +802,10 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
     public String getOffsetSyncsTopic(String connectorName) {
         String topic = getString(OFFSET_TRANSLATION_SYNCS_TOPIC_CONFIG);
         return blank(topic) ? "_replicator-offset-syncs." + connectorName : topic.trim();
+    }
+
+    public boolean getAclSyncEnabled() {
+        return getBoolean(ACL_SYNC_ENABLE_CONFIG);
     }
 
     public boolean getHeartbeatsEnabled() {

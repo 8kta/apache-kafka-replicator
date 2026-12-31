@@ -70,13 +70,18 @@ abstract class ReplicatorItSupport {
             .withNetworkAliases("source")
             .withListener("source:19092")
             // Testcontainers gives every KRaft broker the same default cluster ID; real clusters differ
-            .withEnv("CLUSTER_ID", Uuid.randomUuid().toString());
+            .withEnv("CLUSTER_ID", Uuid.randomUuid().toString())
+            // An authorizer, for ACL sync; every test client is the unauthenticated super user, so nothing else changes
+            .withEnv("KAFKA_AUTHORIZER_CLASS_NAME", "org.apache.kafka.metadata.authorizer.StandardAuthorizer")
+            .withEnv("KAFKA_SUPER_USERS", "User:ANONYMOUS");
 
     protected static final KafkaContainer TARGET = new KafkaContainer(IMAGE)
             .withNetwork(NETWORK)
             .withNetworkAliases("target")
             .withListener("target:19092")
-            .withEnv("CLUSTER_ID", Uuid.randomUuid().toString());
+            .withEnv("CLUSTER_ID", Uuid.randomUuid().toString())
+            .withEnv("KAFKA_AUTHORIZER_CLASS_NAME", "org.apache.kafka.metadata.authorizer.StandardAuthorizer")
+            .withEnv("KAFKA_SUPER_USERS", "User:ANONYMOUS");
 
     protected static final GenericContainer<?> CONNECT = newConnectWorker(connectorJar(), "connect", "replicator-it", "_connect");
 

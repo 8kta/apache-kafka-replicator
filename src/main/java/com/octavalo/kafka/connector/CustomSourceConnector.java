@@ -76,6 +76,7 @@ public class CustomSourceConnector extends SourceConnector {
 
     private String heartbeatsTopic;
     private HeartbeatEmitter heartbeats;
+    private AclSync aclSync;
     private Function<Properties, org.apache.kafka.clients.producer.Producer<byte[], byte[]>> heartbeatProducerFactory =
             HeartbeatEmitter::defaultProducer;
 
@@ -147,6 +148,10 @@ public class CustomSourceConnector extends SourceConnector {
             currentTopics = discoverTopics();
             if (topicManager != null) {
                 topicManager.reconcile(currentTopics);
+            }
+            if (config.getAclSyncEnabled()) {
+                aclSync = AclSync.create(sourceAdmin, targetAdmin, namer, config);
+                aclSync.sync(currentTopics);
             }
             if (staticAssignment) {
                 currentPartitions = sourcePartitionCounts(currentTopics);
@@ -280,6 +285,9 @@ public class CustomSourceConnector extends SourceConnector {
             Set<String> found = discoverTopics();
             if (topicManager != null) {
                 topicManager.reconcile(found);
+            }
+            if (aclSync != null) {
+                aclSync.sync(found);
             }
             Map<String, Integer> partitions = staticAssignment ? sourcePartitionCounts(found) : Collections.emptyMap();
             boolean topicsChanged = !Objects.equals(found, currentTopics);
@@ -513,6 +521,7 @@ public class CustomSourceConnector extends SourceConnector {
             heartbeats = null;
         }
         heartbeatsTopic = null;
+        aclSync = null;
         if (offsetTranslator != null) {
             offsetTranslator.close();
             offsetTranslator = null;
