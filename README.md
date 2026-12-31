@@ -36,6 +36,8 @@ apache-kafka-replicator/
 - **Cross-cluster replication**: Replicate data from one Kafka cluster to another, or between topics of the same cluster
 - **Topic selection**: By name, regular expression and exclude list; new matching topics are picked up automatically
 - **Topic renaming**: Target topic names from a pattern such as `dc1.${topic}`
+- **Exactly-once delivery**: Optional, with Kafka Connect 3.3+ (records and offsets committed in one transaction)
+- **Safe by default**: Connectors whose converters would re-encode the data are rejected
 - **Target topic management**: Missing target topics are created with the source's partitions, replication factor and configs; too-small topics are expanded; config changes are synced
 - **Preserve message integrity**: Maintains original keys, values, and headers
 - **Partition preservation**: Option to maintain source partition assignment
@@ -103,12 +105,15 @@ preserve.timestamps=true
 - `source.bootstrap.servers`: Bootstrap servers for the source Kafka cluster
 - One or more of `source.topic`, `topics`, `topics.regex` (see topic selection below)
 
-**Converters (required for an exact copy):** the connector hands Kafka Connect raw bytes. Set these in the connector config, otherwise the worker's default converters (usually `JsonConverter`) wrap every key, value and header:
+**Converters (required):** the connector hands Kafka Connect raw bytes. These three settings must be in the connector config, otherwise Connect rejects the connector when it is created (the connector can't see the worker's defaults, and any other converter re-encodes the data, e.g. `JsonConverter` wraps every value in JSON):
 ```properties
 key.converter=org.apache.kafka.connect.converters.ByteArrayConverter
 value.converter=org.apache.kafka.connect.converters.ByteArrayConverter
 header.converter=org.apache.kafka.connect.converters.ByteArrayConverter
 ```
+Set `converter.check=false` to allow other converters anyway.
+
+**Schema Registry:** records are copied byte for byte, including the schema ID that Avro/Protobuf/JSON Schema serializers put in front of each value. Consumers of the target topics must use a Schema Registry that resolves the same IDs to the same schemas: either the same registry as the source, or one kept in sync with it (Confluent Schema Linking or registry replication). The connector does not copy schemas.
 
 **Topic selection and naming:**
 - `topics`: Comma-separated source topic names.
@@ -117,6 +122,8 @@ header.converter=org.apache.kafka.connect.converters.ByteArrayConverter
 - `topic.rename.format`: Target topic name, with `${topic}` replaced by the source topic name (default `${topic}`), e.g. `dc1.${topic}`. Must contain `${topic}` when more than one topic can be replicated.
 - `topic.poll.interval.ms`: How often new, deleted or changed source topics are picked up (default `120000`). Tasks are reconfigured when the set of topics changes.
 - `source.topic` / `target.topic`: The original single-topic settings, still supported. `target.topic` only works with `source.topic` alone.
+
+*Changing `topic.rename.format` on an existing connector:* offsets belong to the source partitions, so the connector carries on where it was and only new records go to the new target names; nothing is re-copied and the old target topics are left as they are. To copy everything under the new names, create a new connector (offsets are kept per connector name). On a single cluster, add the old naming pattern to `topics.exclude` first: the connector recognises its own output only by the current format, so a regex like `orders.*` would otherwise pick up the old copies (`orders.copy` → `orders.copy.replica`).
 
 **Target topic management** (active only when `target.bootstrap.servers` is set; enabling one explicitly without it is rejected):
 - `topic.auto.create`: Create missing target topics with the source's partition count, replication factor and topic-level configs (default `true`).
@@ -127,6 +134,11 @@ header.converter=org.apache.kafka.connect.converters.ByteArrayConverter
 - `topic.timestamp.type`: `CreateTime` or `LogAppendTime` for target topics (default: copy the source's setting). When set, config sync enforces it on existing topics too.
 - `target.bootstrap.servers`: Bootstrap servers of the target cluster. Also enables the task-side check: a task never writes to a missing or too-small target topic. When the connector is going to create or expand it, the affected partitions are paused until it has (at most `2 × topic.poll.interval.ms + 60 s`); otherwise the task fails with a clear error.
 - `target.admin.*`: Client settings for the target cluster, passed through with the prefix removed, e.g. `target.admin.security.protocol=SASL_SSL`, `target.admin.sasl.mechanism=PLAIN`, `target.admin.sasl.jaas.config=...`, `target.admin.ssl.truststore.location=...`.
+
+**Delivery guarantee and partition assignment:**
+- `partition.assignment`: `group` (default) or `static`. With `group`, tasks share the source consumer group and Kafka balances partitions between them; partitions of a failed task move to the healthy ones. With `static`, the connector gives each task a fixed set of partitions (round-robin) and reconfigures the tasks when partitions or topics change. Defaults to `static` when `exactly.once.support=required`.
+- **Exactly-once** (Connect 3.3+): set `exactly.once.source.support=enabled` on every worker, and `exactly.once.support=required` on the connector (which selects static assignment). Records and their offsets are then committed in one transaction, so restarts and worker crashes cause no duplicates. Consumers of the target topics must use `isolation.level=read_committed` to skip records of aborted transactions. `exactly.once.support=required` together with `partition.assignment=group` is rejected: when partitions move between tasks of a consumer group, a task's open transaction can still hold records of a partition another task has already resumed.
+- Without exactly-once, delivery is at-least-once: after a crash, records sent since the last offset commit (`offset.flush.interval.ms` on the worker, default 60 s) are copied again.
 
 **Same cluster:** source and target may be the same Kafka cluster (detected by cluster ID, confirmed by shared topic IDs, so clusters with a copied cluster ID are still told apart). `topic.rename.format` must then change the topic name, otherwise the connector refuses to start, and topics the connector produces (anything matching the rename format) are never selected again, so copies are not copied.
 
@@ -304,7 +316,7 @@ curl -X PUT http://localhost:8083/connectors/kafka-replicator-connector/resume
 6. **Data Preservation**: Maintains message keys, values, headers, partitions (optional), and timestamps (optional). Source records without a timestamp get one assigned by the target producer
 7. **Production**: Produces messages to the target topics (named by `topic.rename.format`) via the Kafka Connect framework
 
-**Delivery guarantee:** at-least-once. After a restart or a rebalance between tasks, a few records that were sent but whose offsets were not yet committed by Kafka Connect may be replicated again.
+**Delivery guarantee:** at-least-once by default: after a restart, crash or rebalance, records sent but whose offsets were not yet committed by Kafka Connect are replicated again. Exactly-once is available with `exactly.once.support=required` (see *Delivery guarantee and partition assignment*).
 
 **Error handling:** temporary source-cluster errors (timeouts, broker unavailable) are retried. Permanent errors such as failed authentication or missing ACLs fail the task, so it shows up as `FAILED` in the REST API instead of retrying forever.
 
@@ -442,6 +454,12 @@ The end-to-end tests (`src/test/java/.../it/`) start two Kafka clusters and a Ka
 6b. A wrong password fails the task with an authentication error instead of retrying forever
 6c. With topic management on, a wrong password fails the connector itself at start, before anything is created
 
+`DeliveryIT` checks Phase 3:
+
+14. A connector with a non-byte-array converter is rejected at creation; with `converter.check=false` it is accepted (and the records come out re-encoded, which is why the check exists)
+15. Static assignment: fixed partitions per task, every record exactly once, and partitions added to the source are picked up
+16. Exactly-once: a Connect worker is killed with `kill -9` while records are flowing; after a new worker takes over, a `read_committed` consumer sees every record exactly once (the same crash without exactly-once re-copies the records sent since the last offset commit)
+
 `UpgradeIT` upgrades a running deployment from the original version (`src/test/resources/upgrade/kafka-connector-1.0.0-9a250b8.jar`, built from commit `9a250b8` on `main`): a Connect worker with the old jar replicates, is stopped, and a worker with the new jar joins the same Connect cluster and takes over:
 
 7. A single-partition topic resumes exactly (nothing lost or copied twice). A multi-partition topic loses nothing; the partition whose offset the old version kept resumes exactly, while the others start over (see *Upgrading from the original version*)
@@ -496,8 +514,14 @@ Both bootstrap addresses lead to one cluster and `topic.rename.format` keeps top
 ### A new source topic is not replicated
 New topics are picked up every `topic.poll.interval.ms` (default 2 minutes). Check that the name matches `topics`/`topics.regex`, is not matched by `topics.exclude`, is not an internal topic, and (on a single cluster) does not match `topic.rename.format`.
 
+### Connector rejected with "key.converter must be set to ...ByteArrayConverter"
+Add the three converter settings shown under *Converters* to the connector config. Set `converter.check=false` only if you really want records re-encoded.
+
 ### Replicated messages are wrapped in JSON or base64
-The connector is using the worker's default converters. Set `key.converter`, `value.converter` and `header.converter` to `org.apache.kafka.connect.converters.ByteArrayConverter` in the connector config.
+The connector runs with other converters (`converter.check=false`). Set `key.converter`, `value.converter` and `header.converter` to `org.apache.kafka.connect.converters.ByteArrayConverter`.
+
+### Duplicates in the target topic with exactly-once enabled
+Check that consumers use `isolation.level=read_committed`; with the default `read_uncommitted` they also see records of transactions that were aborted (for example by a worker crash).
 
 ## License
 

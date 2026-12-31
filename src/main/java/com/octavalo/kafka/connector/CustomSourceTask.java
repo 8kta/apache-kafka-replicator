@@ -137,11 +137,19 @@ public class CustomSourceTask extends SourceTask {
             }
 
             log.info("Creating Kafka consumer for source cluster: {}", config.getSourceBootstrapServers());
+            List<TopicPartition> fixedPartitions = taskPartitions(props);
             synchronized (consumerLock) {
                 consumer = new KafkaConsumer<>(consumerProperties());
-                // All tasks share one consumer group, so the group coordinator splits the partitions
-                // between them. Stored Connect offsets are applied each time partitions are assigned.
-                if (!topics.isEmpty()) {
+                if (fixedPartitions != null) {
+                    // Static assignment (required for exactly-once): this task owns exactly these partitions
+                    // until the connector reconfigures the tasks
+                    consumer.assign(fixedPartitions);
+                    validateAssignment(fixedPartitions);
+                    seekToStoredOffsets(fixedPartitions);
+                    log.info("Assigned partitions: {}", fixedPartitions);
+                } else if (!topics.isEmpty()) {
+                    // All tasks share one consumer group, so the group coordinator splits the partitions
+                    // between them. Stored Connect offsets are applied each time partitions are assigned.
                     consumer.subscribe(topics, new OffsetRestoringListener());
                 } else {
                     consumer.subscribe(regex, new OffsetRestoringListener());
@@ -184,6 +192,44 @@ public class CustomSourceTask extends SourceTask {
             throw new ConnectException("No source topics assigned to this task");
         }
         return new ArrayList<>(list);
+    }
+
+    /** Fixed partitions from the connector (task.partitions, "topic:p,..."), or null with group assignment. */
+    private static List<TopicPartition> taskPartitions(Map<String, String> props) {
+        String assigned = props.get(CustomSourceConnector.TASK_PARTITIONS_CONFIG);
+        if (assigned == null) {
+            return null;
+        }
+        List<TopicPartition> partitions = new ArrayList<>();
+        for (String entry : assigned.split(",")) {
+            String trimmed = entry.trim();
+            int colon = trimmed.lastIndexOf(':');
+            if (colon <= 0) {
+                continue;
+            }
+            try {
+                partitions.add(new TopicPartition(trimmed.substring(0, colon), Integer.parseInt(trimmed.substring(colon + 1))));
+            } catch (NumberFormatException e) {
+                throw new ConnectException("Invalid partition '" + trimmed + "' in " + CustomSourceConnector.TASK_PARTITIONS_CONFIG);
+            }
+        }
+        if (partitions.isEmpty()) {
+            throw new ConnectException("No source partitions assigned to this task");
+        }
+        return partitions;
+    }
+
+    private void seekToStoredOffsets(Collection<TopicPartition> partitions) {
+        Map<TopicPartition, Long> stored = loadStoredOffsets(partitions);
+        for (TopicPartition tp : partitions) {
+            Long offset = stored.get(tp);
+            if (offset != null) {
+                consumer.seek(tp, offset);
+                log.info("Resuming {} from stored offset {}", tp, offset);
+            } else {
+                log.info("No stored offset for {}, starting from the earliest offset", tp);
+            }
+        }
     }
 
     private Properties consumerProperties() {
@@ -528,16 +574,7 @@ public class CustomSourceTask extends SourceTask {
                 consumer.pause(partitions);
                 return;
             }
-            Map<TopicPartition, Long> stored = loadStoredOffsets(partitions);
-            for (TopicPartition tp : partitions) {
-                Long offset = stored.get(tp);
-                if (offset != null) {
-                    consumer.seek(tp, offset);
-                    log.info("Resuming {} from stored offset {}", tp, offset);
-                } else {
-                    log.info("No stored offset for {}, starting from the earliest offset", tp);
-                }
-            }
+            seekToStoredOffsets(partitions);
         }
     }
 

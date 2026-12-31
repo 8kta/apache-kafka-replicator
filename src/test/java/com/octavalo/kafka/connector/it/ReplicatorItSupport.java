@@ -85,7 +85,8 @@ abstract class ReplicatorItSupport {
      * loading {@code jar} as its only plugin. Workers with the same group and storage prefix form one Connect
      * cluster, so a new worker picks up the connectors and offsets of an old one.
      */
-    protected static GenericContainer<?> newConnectWorker(Path jar, String alias, String groupId, String storagePrefix) {
+    protected static GenericContainer<?> newConnectWorker(Path jar, String alias, String groupId, String storagePrefix,
+                                                          String... extraWorkerProperties) {
         return new GenericContainer<>(IMAGE)
                 .withNetwork(NETWORK)
                 .withNetworkAliases(alias)
@@ -110,6 +111,7 @@ abstract class ReplicatorItSupport {
                         "plugin.path=/opt/connectors",
                         "listeners=http://0.0.0.0:8083",
                         "rest.advertised.host.name=" + alias,
+                        String.join("\n", extraWorkerProperties),
                         "EOF",
                         "exec /opt/kafka/bin/connect-distributed.sh /tmp/worker.properties"))
                 .waitingFor(Wait.forHttp("/connector-plugins").forPort(8083).forStatusCode(200))
@@ -219,6 +221,26 @@ abstract class ReplicatorItSupport {
         fail("connector " + name + " not RUNNING with " + tasks + " tasks; last status: " + status + "\n" + connectLogs(worker));
     }
 
+    /**
+     * Waits until every task runs on {@code workerId}. After a worker crash, the status topic keeps showing the
+     * dead worker's tasks as RUNNING until Connect notices, so RUNNING alone doesn't mean the new worker took over.
+     */
+    protected static void waitForTasksOn(ConnectRestClient client, GenericContainer<?> worker, String name, int tasks,
+                                         String workerId) throws Exception {
+        await("all " + tasks + " tasks of " + name + " RUNNING on " + workerId, Duration.ofMinutes(2), () -> {
+            JsonNode status = client.status(name);
+            if (status == null || status.path("tasks").size() != tasks) {
+                return false;
+            }
+            for (JsonNode task : status.path("tasks")) {
+                if (!"RUNNING".equals(task.path("state").asText()) || !workerId.equals(task.path("worker_id").asText())) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+
     protected JsonNode waitForFailedTask(String name, Duration timeout) throws InterruptedException {
         return waitForFailedTask(connect, name, timeout);
     }
@@ -296,7 +318,16 @@ abstract class ReplicatorItSupport {
      */
     protected static List<ConsumerRecord<byte[], byte[]>> consume(KafkaContainer cluster, String topic, int expected)
             throws InterruptedException {
+        return consume(cluster, topic, expected, false);
+    }
+
+    /** Like {@link #consume(KafkaContainer, String, int)}; with readCommitted, records of aborted transactions are skipped. */
+    protected static List<ConsumerRecord<byte[], byte[]>> consume(KafkaContainer cluster, String topic, int expected,
+                                                                  boolean readCommitted) throws InterruptedException {
         Properties props = new Properties();
+        if (readCommitted) {
+            props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
+        }
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, cluster.getBootstrapServers());
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());

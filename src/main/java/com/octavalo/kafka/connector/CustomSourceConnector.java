@@ -4,16 +4,22 @@ import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.ListTopicsOptions;
 import org.apache.kafka.clients.admin.TopicListing;
 import org.apache.kafka.common.Uuid;
+import org.apache.kafka.clients.admin.TopicDescription;
+import org.apache.kafka.common.KafkaFuture;
+import org.apache.kafka.common.config.Config;
 import org.apache.kafka.common.config.ConfigDef;
+import org.apache.kafka.common.config.ConfigValue;
 import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.connect.connector.Task;
 import org.apache.kafka.connect.errors.ConnectException;
+import org.apache.kafka.connect.source.ExactlyOnceSupport;
 import org.apache.kafka.connect.source.SourceConnector;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -22,7 +28,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -34,6 +42,8 @@ public class CustomSourceConnector extends SourceConnector {
 
     /** Task config key carrying the comma-separated source topics a task subscribes to. */
     static final String TASK_TOPICS_CONFIG = "task.topics";
+    /** Task config key carrying the fixed partitions of a task with static assignment: "topic:p,topic:p". */
+    static final String TASK_PARTITIONS_CONFIG = "task.partitions";
 
     private static final long ADMIN_TIMEOUT_MS = 30_000;
 
@@ -48,6 +58,9 @@ public class CustomSourceConnector extends SourceConnector {
     private TopicManager topicManager;
     private ScheduledExecutorService topicMonitor;
     private volatile Set<String> currentTopics = Collections.emptySet();
+    /** Source partition count per replicated topic; only tracked with static assignment. */
+    private volatile Map<String, Integer> currentPartitions = Collections.emptyMap();
+    private boolean staticAssignment;
 
     /** For tests: replaces how Admin clients for the source and target clusters are created. */
     void setAdminFactory(Function<Properties, Admin> adminFactory) {
@@ -76,8 +89,10 @@ public class CustomSourceConnector extends SourceConnector {
             if (targetProps != null) {
                 targetAdmin = adminFactory.apply(targetProps);
             }
-            // Listing topics (regex) and describing source topics (topic management) need a source admin
-            if (config.getTopicsRegex() != null || targetAdmin != null) {
+            staticAssignment = config.useStaticAssignment();
+            // Listing topics (regex), describing source topics (topic management) and knowing the partitions to
+            // hand out (static assignment) need a source admin
+            if (config.getTopicsRegex() != null || targetAdmin != null || staticAssignment) {
                 sourceAdmin = adminFactory.apply(config.getSourceClientProperties());
             }
 
@@ -100,6 +115,11 @@ public class CustomSourceConnector extends SourceConnector {
             currentTopics = discoverTopics();
             if (topicManager != null) {
                 topicManager.reconcile(currentTopics);
+            }
+            if (staticAssignment) {
+                currentPartitions = sourcePartitionCounts(currentTopics);
+                log.info("Static partition assignment{}: {}",
+                        config.isExactlyOnceRequired() ? " (exactly-once)" : "", currentPartitions);
             }
 
             if (sourceAdmin != null) {
@@ -202,9 +222,15 @@ public class CustomSourceConnector extends SourceConnector {
             if (topicManager != null) {
                 topicManager.reconcile(found);
             }
-            if (!Objects.equals(found, currentTopics)) {
-                log.info("Replicated topics changed from {} to {}; reconfiguring tasks", currentTopics, found);
+            Map<String, Integer> partitions = staticAssignment ? sourcePartitionCounts(found) : Collections.emptyMap();
+            boolean topicsChanged = !Objects.equals(found, currentTopics);
+            boolean partitionsChanged = staticAssignment && !Objects.equals(partitions, currentPartitions);
+            if (topicsChanged || partitionsChanged) {
+                log.info("Replicated {} changed from {} to {}; reconfiguring tasks",
+                        partitionsChanged ? "partitions" : "topics",
+                        partitionsChanged ? currentPartitions : currentTopics, partitionsChanged ? partitions : found);
                 currentTopics = found;
+                currentPartitions = partitions;
                 context.requestTaskReconfiguration();
             }
         } catch (Exception e) {
@@ -216,8 +242,76 @@ public class CustomSourceConnector extends SourceConnector {
         }
     }
 
+    /** Partition count of each topic; topics deleted in the meantime are left out. */
+    private Map<String, Integer> sourcePartitionCounts(Set<String> topics) throws Exception {
+        Map<String, Integer> counts = new TreeMap<>();
+        if (topics.isEmpty()) {
+            return counts;
+        }
+        for (Map.Entry<String, KafkaFuture<TopicDescription>> entry
+                : sourceAdmin.describeTopics(topics).topicNameValues().entrySet()) {
+            try {
+                counts.put(entry.getKey(), entry.getValue().get(ADMIN_TIMEOUT_MS, TimeUnit.MILLISECONDS).partitions().size());
+            } catch (ExecutionException e) {
+                log.warn("Could not describe source topic '{}': {}", entry.getKey(), e.getCause().getMessage());
+            }
+        }
+        return counts;
+    }
+
     Set<String> currentTopics() {
         return currentTopics;
+    }
+
+    // ------------------------------------------------------------------ exactly-once and validation
+
+    /**
+     * Exactly-once delivery (Connect 3.3+, worker exactly.once.source.support=enabled) is only safe with static
+     * assignment: when partitions move between tasks of one consumer group, a task's open transaction can still
+     * hold records of a partition another task has already resumed from the committed offsets.
+     */
+    @Override
+    public ExactlyOnceSupport exactlyOnceSupport(Map<String, String> connectorConfig) {
+        try {
+            return new CustomSourceConnectorConfig(connectorConfig).useStaticAssignment()
+                    ? ExactlyOnceSupport.SUPPORTED
+                    : ExactlyOnceSupport.UNSUPPORTED;
+        } catch (ConfigException e) {
+            return ExactlyOnceSupport.UNSUPPORTED;
+        }
+    }
+
+    @Override
+    public Config validate(Map<String, String> connectorConfigs) {
+        Config result = super.validate(connectorConfigs);
+        Map<String, ConfigValue> values = new HashMap<>();
+        for (ConfigValue value : result.configValues()) {
+            values.put(value.name(), value);
+        }
+
+        ConfigValue converterCheck = values.get(CustomSourceConnectorConfig.CONVERTER_CHECK_CONFIG);
+        if (converterCheck != null && !Boolean.FALSE.equals(converterCheck.value())) {
+            for (String key : Arrays.asList("key.converter", "value.converter", "header.converter")) {
+                String converter = connectorConfigs.get(key);
+                if (!CustomSourceConnectorConfig.BYTE_ARRAY_CONVERTER.equals(converter == null ? null : converter.trim())) {
+                    converterCheck.addErrorMessage(String.format(
+                            "%s must be set to %s in the connector config (it is %s). Other converters re-encode "
+                                    + "records instead of copying them byte for byte. Set %s=false to allow it anyway.",
+                            key, CustomSourceConnectorConfig.BYTE_ARRAY_CONVERTER,
+                            converter == null ? "not set, so the worker default applies" : converter,
+                            CustomSourceConnectorConfig.CONVERTER_CHECK_CONFIG));
+                }
+            }
+        }
+
+        ConfigValue assignment = values.get(CustomSourceConnectorConfig.PARTITION_ASSIGNMENT_CONFIG);
+        String exactlyOnce = connectorConfigs.get(CustomSourceConnectorConfig.EXACTLY_ONCE_SUPPORT_CONFIG);
+        if (assignment != null && CustomSourceConnectorConfig.ASSIGNMENT_GROUP.equals(assignment.value())
+                && exactlyOnce != null && "required".equalsIgnoreCase(exactlyOnce.trim())) {
+            assignment.addErrorMessage("exactly.once.support=required needs partition.assignment=static (or unset): "
+                    + "with group assignment a rebalance can duplicate records despite transactions");
+        }
+        return result;
     }
 
     @Override
@@ -244,6 +338,10 @@ public class CustomSourceConnector extends SourceConnector {
                 return Collections.emptyList();
             }
 
+            if (staticAssignment) {
+                return staticTaskConfigs(maxTasks);
+            }
+
             String topicList = String.join(",", topics);
             List<Map<String, String>> configs = new ArrayList<>();
             for (int i = 0; i < maxTasks; i++) {
@@ -266,6 +364,42 @@ public class CustomSourceConnector extends SourceConnector {
         }
     }
 
+    /** Spreads every source partition round-robin over at most maxTasks tasks. */
+    private List<Map<String, String>> staticTaskConfigs(int maxTasks) {
+        List<String> partitions = new ArrayList<>();
+        for (Map.Entry<String, Integer> topic : currentPartitions.entrySet()) {
+            for (int p = 0; p < topic.getValue(); p++) {
+                partitions.add(topic.getKey() + ":" + p);
+            }
+        }
+        if (partitions.isEmpty()) {
+            log.warn("No source partitions to assign yet; no tasks will run until a topic appears");
+            return Collections.emptyList();
+        }
+        int tasks = Math.min(maxTasks, partitions.size());
+        List<List<String>> perTask = new ArrayList<>();
+        List<Set<String>> topicsPerTask = new ArrayList<>();
+        for (int i = 0; i < tasks; i++) {
+            perTask.add(new ArrayList<>());
+            topicsPerTask.add(new TreeSet<>());
+        }
+        for (int i = 0; i < partitions.size(); i++) {
+            String partition = partitions.get(i);
+            perTask.get(i % tasks).add(partition);
+            topicsPerTask.get(i % tasks).add(partition.substring(0, partition.lastIndexOf(':')));
+        }
+        List<Map<String, String>> configs = new ArrayList<>();
+        for (int i = 0; i < tasks; i++) {
+            Map<String, String> taskConfig = new HashMap<>(configProps);
+            taskConfig.put("task.id", String.valueOf(i));
+            taskConfig.put(TASK_TOPICS_CONFIG, String.join(",", topicsPerTask.get(i)));
+            taskConfig.put(TASK_PARTITIONS_CONFIG, String.join(",", perTask.get(i)));
+            configs.add(taskConfig);
+        }
+        log.info("Assigned {} partitions to {} task(s)", partitions.size(), tasks);
+        return configs;
+    }
+
     @Override
     public void stop() {
         log.info("Stopping CustomSourceConnector");
@@ -274,6 +408,7 @@ public class CustomSourceConnector extends SourceConnector {
             config = null;
             configProps = null;
             currentTopics = Collections.emptySet();
+            currentPartitions = Collections.emptyMap();
             log.info("CustomSourceConnector stopped successfully");
         } catch (Exception e) {
             log.error("Error while stopping connector: {}", e.getMessage(), e);

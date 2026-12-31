@@ -52,6 +52,7 @@ final class AdminTestSupport {
             }
             CreatePartitionsResult result = org.mockito.Mockito.mock(CreatePartitionsResult.class);
             org.mockito.Mockito.when(result.values()).thenReturn(results);
+            org.mockito.Mockito.when(result.all()).thenReturn(KafkaFuture.allOf(results.values().toArray(new KafkaFuture[0])));
             return result;
         }).when(admin).createPartitions(anyMap(), any());
         return admin;

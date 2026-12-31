@@ -141,6 +141,22 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
             + "Client settings for this check (security, SASL, SSL) are taken from properties prefixed with '"
             + "target.admin.', e.g. target.admin.security.protocol.";
 
+    public static final String CONVERTER_CHECK_CONFIG = "converter.check";
+    private static final String CONVERTER_CHECK_DOC = "Reject connector configs whose key.converter, value.converter "
+            + "or header.converter is not org.apache.kafka.connect.converters.ByteArrayConverter. Any other converter "
+            + "re-encodes the data instead of copying it byte for byte";
+    public static final String BYTE_ARRAY_CONVERTER = "org.apache.kafka.connect.converters.ByteArrayConverter";
+
+    public static final String PARTITION_ASSIGNMENT_CONFIG = "partition.assignment";
+    public static final String ASSIGNMENT_GROUP = "group";
+    public static final String ASSIGNMENT_STATIC = "static";
+    private static final String PARTITION_ASSIGNMENT_DOC = "How source partitions are spread over tasks. 'group': tasks "
+            + "share a consumer group and Kafka balances partitions between them (moves partitions of failed tasks). "
+            + "'static': the connector gives each task a fixed set of partitions and reconfigures tasks when partitions "
+            + "change; required for exactly-once delivery. Default: static when exactly.once.support=required, else group";
+    /** Connect's own connector property for exactly-once source support (KIP-618). */
+    public static final String EXACTLY_ONCE_SUPPORT_CONFIG = "exactly.once.support";
+
     /** Prefix for extra source consumer settings, passed through with the prefix removed. */
     public static final String SOURCE_CONSUMER_PREFIX = "source.consumer.";
 
@@ -385,6 +401,22 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
                 .define(TOPIC_CONFIG_SYNC_EXCLUDE_CONFIG, Type.LIST, "", Importance.LOW, TOPIC_CONFIG_SYNC_EXCLUDE_DOC)
                 .define(TOPIC_REPLICATION_FACTOR_CONFIG, Type.INT, -1, Importance.LOW, TOPIC_REPLICATION_FACTOR_DOC)
                 .define(TOPIC_TIMESTAMP_TYPE_CONFIG, Type.STRING, null, Importance.LOW, TOPIC_TIMESTAMP_TYPE_DOC)
+                .define(CONVERTER_CHECK_CONFIG, Type.BOOLEAN, true, Importance.LOW, CONVERTER_CHECK_DOC)
+                .define(PARTITION_ASSIGNMENT_CONFIG, Type.STRING, null,
+                        new ConfigDef.Validator() {
+                            @Override
+                            public void ensureValid(String name, Object value) {
+                                if (value != null && !ASSIGNMENT_GROUP.equals(value) && !ASSIGNMENT_STATIC.equals(value)) {
+                                    throw new ConfigException(name, value, "must be 'group' or 'static'");
+                                }
+                            }
+
+                            @Override
+                            public String toString() {
+                                return "[group, static]";
+                            }
+                        },
+                        Importance.MEDIUM, PARTITION_ASSIGNMENT_DOC)
                 .define(TARGET_BOOTSTRAP_SERVERS_CONFIG,
                         Type.STRING,
                         null,
@@ -625,5 +657,22 @@ public class CustomSourceConnectorConfig extends AbstractConfig {
         if (value != null) {
             props.put(key, value);
         }
+    }
+
+    // ------------------------------------------------------------------ assignment and exactly-once
+
+    /** Whether Connect was asked for exactly-once delivery (exactly.once.support=required). */
+    public boolean isExactlyOnceRequired() {
+        Object value = originals().get(EXACTLY_ONCE_SUPPORT_CONFIG);
+        return value != null && "required".equalsIgnoreCase(value.toString().trim());
+    }
+
+    /** Fixed partitions per task: explicitly requested, or implied by exactly.once.support=required. */
+    public boolean useStaticAssignment() {
+        String assignment = getString(PARTITION_ASSIGNMENT_CONFIG);
+        if (assignment != null) {
+            return ASSIGNMENT_STATIC.equals(assignment);
+        }
+        return isExactlyOnceRequired();
     }
 }

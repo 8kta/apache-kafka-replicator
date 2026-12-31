@@ -32,6 +32,11 @@ final class ConnectRestClient {
         send("POST", "/connectors", body, 201);
     }
 
+    /** Creates a connector expecting Connect to reject it; returns the error body. */
+    JsonNode createConnectorExpectingRejection(String name, Map<String, String> config) {
+        return send("POST", "/connectors", Map.of("name", name, "config", config), 400);
+    }
+
     void deleteConnector(String name) {
         send("DELETE", "/connectors/" + name, null, 204, 404);
     }
